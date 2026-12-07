@@ -1,0 +1,706 @@
+// CarpoolBuddy front end: a small hash-routed single page app, no build step.
+
+const app = document.getElementById('app');
+const nav = document.getElementById('nav');
+const state = { me: null, vehicle: null, config: {} };
+
+// ---------- utilities ----------
+
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => (
+  { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+async function api(path, { method = 'GET', body, raw } = {}) {
+  const opts = { method, credentials: 'same-origin', headers: {} };
+  if (raw) {
+    opts.body = raw;
+    opts.headers['content-type'] = raw.type;
+  } else if (body !== undefined) {
+    opts.body = JSON.stringify(body);
+    opts.headers['content-type'] = 'application/json';
+  }
+  const res = await fetch(`/api${path}`, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || `请求失败（${res.status}）`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+let toastTimer;
+function toast(msg, isError = false) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = `toast${isError ? ' error' : ''}`;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, isError ? 4500 : 2500);
+}
+
+const WEEK = ['日', '一', '二', '三', '四', '五', '六'];
+function fmtTime(iso) {
+  const d = new Date(iso);
+  const today = new Date();
+  const tomorrow = new Date(); tomorrow.setDate(today.getDate() + 1);
+  const same = (a, b) => a.toDateString() === b.toDateString();
+  const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  let day = `${d.getMonth() + 1}月${d.getDate()}日 周${WEEK[d.getDay()]}`;
+  if (same(d, today)) day = `今天 ${day}`;
+  else if (same(d, tomorrow)) day = `明天 ${day}`;
+  if (d.getFullYear() !== today.getFullYear()) day = `${d.getFullYear()}年${day}`;
+  return `${day} ${hm}`;
+}
+
+/** ISO -> value for <input type="datetime-local"> in local time. */
+function toLocalInput(iso) {
+  const d = new Date(iso);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+const isPast = (iso) => new Date(iso).getTime() < Date.now();
+
+function avatar(src, name, cls = '') {
+  if (src) return `<img class="avatar ${cls}" src="${esc(src)}" alt="" referrerpolicy="no-referrer">`;
+  return `<span class="avatar ${cls}">${esc((name || '?').slice(0, 1).toUpperCase())}</span>`;
+}
+
+const kindBadge = (kind) => (kind === 'driver'
+  ? '<span class="badge driver">🚗 车主 · 找乘客</span>'
+  : '<span class="badge rider">🙋 乘客 · 找车</span>');
+
+function seatsText(p) {
+  if (p.kind === 'driver') return p.seats_left > 0 ? `剩 ${p.seats_left} 座（共 ${p.seats}）` : '已满座';
+  return `${p.seats} 人`;
+}
+
+function postStatusBadge(p) {
+  if (p.status === 'closed') return '<span class="badge gray">已关闭</span>';
+  if (isPast(p.depart_at)) return '<span class="badge gray">已过期</span>';
+  if (p.kind === 'driver' && p.seats_left === 0) return '<span class="badge warn">已满座</span>';
+  return '<span class="badge ok">进行中</span>';
+}
+
+const REQ_STATUS = {
+  pending: '<span class="badge warn">等待确认</span>',
+  accepted: '<span class="badge ok">已确认</span>',
+  declined: '<span class="badge bad">已婉拒</span>',
+  cancelled: '<span class="badge gray">已取消</span>',
+};
+
+function contactBlock(c, title = '联系方式') {
+  if (!c) return '';
+  const parts = [];
+  if (c.phone) parts.push(`<div>📞 电话：<a href="tel:${esc(c.phone)}">${esc(c.phone)}</a></div>`);
+  if (c.wechat_id) {
+    parts.push(`<div>💬 微信：<strong>${esc(c.wechat_id)}</strong>
+      <button class="btn sm" data-copy="${esc(c.wechat_id)}">复制</button></div>`);
+  }
+  if (c.qr_url) parts.push(`<div><img class="qr" src="${esc(c.qr_url)}" alt="微信二维码"></div>`);
+  if (!parts.length) parts.push('<div class="muted">对方还没填写联系方式</div>');
+  return `<div class="contact"><strong>${esc(title)}</strong>${parts.join('')}</div>`;
+}
+
+function profileComplete() {
+  return !!(state.me && (state.me.phone || state.me.wechat_id));
+}
+
+function loginUrl() {
+  return '/auth/google';
+}
+
+// ---------- session & nav ----------
+
+async function loadMe() {
+  const data = await api('/me');
+  state.me = data.user;
+  state.vehicle = data.vehicle;
+  state.config = data.config || {};
+}
+
+function renderNav(path) {
+  const link = (href, label, match) =>
+    `<a href="${href}" class="${match ? 'active' : ''}">${label}</a>`;
+  if (!state.me) {
+    nav.innerHTML = link('#/', '找车 / 找人', path === '/')
+      + link('#/login', '登录', path === '/login');
+    return;
+  }
+  nav.innerHTML = link('#/', '找车 / 找人', path === '/')
+    + link('#/new', '发布', path === '/new')
+    + link('#/mine', '我的帖子', path === '/mine')
+    + `<a href="#/me" class="${path === '/me' ? 'active' : ''}" title="我的资料">${avatar(state.me.avatar_url, state.me.display_name)}</a>`;
+}
+
+// ---------- router ----------
+
+function parseHash() {
+  const h = location.hash.replace(/^#/, '') || '/';
+  const [path, qs] = h.split('?');
+  return { path: path || '/', query: new URLSearchParams(qs || '') };
+}
+
+let renderSeq = 0;
+async function router() {
+  const seq = ++renderSeq;
+  const { path, query } = parseHash();
+  renderNav(path);
+  const routes = [
+    [/^\/$/, () => homePage(query)],
+    [/^\/login$/, () => loginPage()],
+    [/^\/post\/([\w-]+)$/, (m) => postPage(m[1])],
+    [/^\/new$/, () => formPage({ query })],
+    [/^\/edit\/([\w-]+)$/, (m) => formPage({ editId: m[1] })],
+    [/^\/me$/, () => profilePage(query)],
+    [/^\/mine$/, () => minePage(query)],
+  ];
+  for (const [re, fn] of routes) {
+    const m = path.match(re);
+    if (!m) continue;
+    app.innerHTML = '<div class="empty">加载中…</div>';
+    try {
+      const html = await fn(m);
+      if (seq !== renderSeq) return; // a newer navigation happened
+      if (typeof html === 'string') app.innerHTML = html;
+      window.scrollTo(0, 0);
+    } catch (err) {
+      if (seq !== renderSeq) return;
+      if (err.status === 401) { location.hash = '#/login'; return; }
+      app.innerHTML = `<div class="card empty">😕 ${esc(err.message)}<br><br><a href="#/">回首页</a></div>`;
+    }
+    return;
+  }
+  app.innerHTML = '<div class="card empty">页面不存在。<a href="#/">回首页</a></div>';
+}
+
+function requireLogin() {
+  if (!state.me) {
+    location.hash = '#/login';
+    const e = new Error('请先登录'); e.status = 401; throw e;
+  }
+}
+
+// Global click handling for copy buttons and data-action buttons.
+document.addEventListener('click', async (e) => {
+  const copy = e.target.closest('[data-copy]');
+  if (copy) {
+    try { await navigator.clipboard.writeText(copy.dataset.copy); toast('已复制'); }
+    catch { toast('复制失败，请手动选择', true); }
+  }
+});
+
+// ---------- pages ----------
+
+async function homePage(query) {
+  const kind = query.get('kind') || '';
+  const from = query.get('from') || '';
+  const to = query.get('to') || '';
+  const date = query.get('date') || '';
+  const params = new URLSearchParams();
+  if (kind) params.set('kind', kind);
+  if (from) params.set('from', from);
+  if (to) params.set('to', to);
+  if (date) {
+    const start = new Date(`${date}T00:00`);
+    const end = new Date(start); end.setDate(end.getDate() + 1);
+    params.set('after', start.toISOString());
+    params.set('before', end.toISOString());
+  }
+  const { posts } = await api(`/posts?${params}`);
+
+  const segBtn = (k, label) => `<button type="button" data-kind="${k}" class="${kind === k ? 'on' : ''}">${label}</button>`;
+  const cards = posts.map((p) => `
+    <a class="card post-card" href="#/post/${p.id}">
+      <div class="row between">${kindBadge(p.kind)}<span class="small muted">${esc(fmtTime(p.depart_at))}</span></div>
+      <div class="route">${esc(p.origin)}<span class="arrow">→</span>${esc(p.destination)}</div>
+      <div class="meta">
+        <span>👥 ${esc(seatsText(p))}</span>
+        ${p.price ? `<span>💰 ${esc(p.price)}</span>` : ''}
+        ${p.vehicle ? `<span>🚙 ${esc(p.vehicle.model)}${p.vehicle.color ? ` · ${esc(p.vehicle.color)}` : ''}</span>` : ''}
+      </div>
+      ${p.notes ? `<div class="small muted" style="margin-top:6px">${esc(p.notes.slice(0, 80))}${p.notes.length > 80 ? '…' : ''}</div>` : ''}
+      <div class="owner">${avatar(p.owner.avatar, p.owner.name)}<span>${esc(p.owner.name)}</span></div>
+    </a>`).join('');
+
+  app.innerHTML = `
+    <section class="hero">
+      <h1>一起拼车，省钱又热闹</h1>
+      <div class="muted">车主发布空座，乘客发布行程，双方互相选择，确认后交换联系方式。</div>
+    </section>
+    <form class="filters" id="filters">
+      <div class="row between">
+        <div class="seg" role="tablist">
+          ${segBtn('', '全部')}${segBtn('driver', '🚗 车主发布')}${segBtn('rider', '🙋 乘客发布')}
+        </div>
+        ${state.me ? '<a class="btn primary" href="#/new">＋ 发布行程</a>' : '<a class="btn primary" href="#/login">登录后发布</a>'}
+      </div>
+      <div class="inputs">
+        <input name="from" placeholder="出发地关键词" value="${esc(from)}">
+        <input name="to" placeholder="目的地关键词" value="${esc(to)}">
+        <input name="date" type="date" value="${esc(date)}" aria-label="日期">
+        <button class="btn" type="submit">搜索</button>
+      </div>
+    </form>
+    <div class="stack">
+      ${cards || '<div class="card empty">暂时没有符合条件的行程。<br>要不你先发一个？</div>'}
+    </div>`;
+
+  const form = document.getElementById('filters');
+  const go = (k) => {
+    const fd = new FormData(form);
+    const q = new URLSearchParams();
+    if (k) q.set('kind', k);
+    for (const key of ['from', 'to', 'date']) if (fd.get(key)) q.set(key, fd.get(key));
+    location.hash = `#/?${q}`;
+  };
+  form.addEventListener('submit', (e) => { e.preventDefault(); go(kind); });
+  form.querySelectorAll('[data-kind]').forEach((b) => b.addEventListener('click', () => go(b.dataset.kind)));
+}
+
+function loginPage() {
+  if (state.me) { location.hash = '#/'; return ''; }
+  const dev = state.config.devLogin ? `
+    <div class="notice" style="margin-top:20px;text-align:left">
+      <strong>本地开发登录</strong>（只在 localhost 且 DEV_LOGIN=1 时出现）
+      <div class="actions" style="margin-top:8px">
+        <a class="btn sm" href="/auth/dev?name=Alice">以 Alice 登录</a>
+        <a class="btn sm" href="/auth/dev?name=Bob">以 Bob 登录</a>
+        <a class="btn sm" href="/auth/dev?name=Carol">以 Carol 登录</a>
+      </div>
+    </div>` : '';
+  const notConfigured = state.config.googleConfigured === false
+    ? '<p class="small muted">⚠️ 服务器还没配置 Google 登录密钥。</p>' : '';
+  return `
+    <div class="card login-box">
+      <div style="font-size:40px">🚗</div>
+      <h1>登录 CarpoolBuddy</h1>
+      <p class="muted">用 Google 账号登录后，就可以发布行程、申请搭车。</p>
+      <a class="btn primary block google-btn" href="${loginUrl()}">
+        <svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>
+        使用 Google 登录
+      </a>
+      ${notConfigured}
+      ${dev}
+    </div>`;
+}
+
+async function postPage(id) {
+  const data = await api(`/posts/${id}`);
+  const p = data.post;
+  const v = data.viewer;
+  const past = isPast(p.depart_at);
+
+  const info = `
+    <div class="card">
+      <div class="row between">${kindBadge(p.kind)}${postStatusBadge(p)}</div>
+      <h1 style="margin:10px 0 14px">${esc(p.origin)}<span class="arrow">→</span>${esc(p.destination)}</h1>
+      <dl class="kv">
+        <dt>出发时间</dt><dd>${esc(fmtTime(p.depart_at))}</dd>
+        <dt>${p.kind === 'driver' ? '座位' : '人数'}</dt><dd>${esc(seatsText(p))}</dd>
+        ${p.price ? `<dt>价格</dt><dd>${esc(p.price)}</dd>` : ''}
+        ${p.vehicle ? `<dt>车辆</dt><dd>${esc(p.vehicle.model)}${p.vehicle.color ? ` · ${esc(p.vehicle.color)}` : ''}${p.vehicle.plate ? ` · 车牌 <strong>${esc(p.vehicle.plate)}</strong>` : ''}</dd>` : ''}
+        ${p.notes ? `<dt>备注</dt><dd style="white-space:pre-wrap">${esc(p.notes)}</dd>` : ''}
+        <dt>发布人</dt><dd class="row" style="gap:8px">${avatar(p.owner.avatar, p.owner.name)} ${esc(p.owner.name)}</dd>
+      </dl>
+    </div>`;
+
+  let side = '';
+  if (!v) {
+    side = `<div class="card"><p>登录后可以${p.kind === 'driver' ? '申请搭车' : '提供顺路车'}。</p><a class="btn primary" href="#/login">登录</a></div>`;
+  } else if (v.is_owner) {
+    side = ownerPanel(p, data.requests || []);
+  } else {
+    side = visitorPanel(p, data, past);
+  }
+
+  app.innerHTML = `<div class="stack">${info}${side}</div>`;
+  bindPostPage(p, data);
+}
+
+function ownerPanel(p, requests) {
+  const closed = p.status === 'closed';
+  const past = isPast(p.depart_at);
+  const reqHtml = requests.length ? requests.map((r) => `
+    <div class="req">
+      <div class="row between">
+        <div class="row" style="gap:8px">${avatar(r.user.avatar, r.user.name)}<strong>${esc(r.user.name)}</strong>
+          ${p.kind === 'driver' ? `<span class="muted small">${r.seats} 人</span>` : ''}</div>
+        ${REQ_STATUS[r.status] || ''}
+      </div>
+      ${r.vehicle ? `<div class="small muted" style="margin-top:6px">🚙 ${esc(r.vehicle.model)}${r.vehicle.color ? ` · ${esc(r.vehicle.color)}` : ''}${r.vehicle.plate ? ` · 车牌 ${esc(r.vehicle.plate)}` : ''}</div>` : ''}
+      ${r.user.bio ? `<div class="small muted" style="margin-top:4px">${esc(r.user.bio)}</div>` : ''}
+      ${r.message ? `<div style="margin-top:6px">“${esc(r.message)}”</div>` : ''}
+      ${r.contact ? `<div style="margin-top:8px">${contactBlock(r.contact, `${r.user.name} 的联系方式`)}</div>` : ''}
+      <div class="actions" style="margin-top:8px">
+        ${r.status === 'pending' ? `
+          <button class="btn sm primary" data-req="${r.id}" data-act="accept">接受</button>
+          <button class="btn sm danger" data-req="${r.id}" data-act="decline">婉拒</button>` : ''}
+        ${r.status === 'accepted' ? `<button class="btn sm danger" data-req="${r.id}" data-act="decline">取消这位</button>` : ''}
+      </div>
+    </div>`).join('') : '<div class="muted">还没有人申请。</div>';
+
+  return `
+    <div class="card">
+      <h2>管理我的帖子</h2>
+      ${past ? '<div class="notice" style="margin-bottom:10px">出发时间已过。可以「再发一次」，换个时间重新发布。</div>' : ''}
+      <div class="actions">
+        <a class="btn" href="#/edit/${p.id}">✏️ 编辑</a>
+        <a class="btn" href="#/new?from=${p.id}">🔁 再发一次</a>
+        ${closed
+          ? (!past ? '<button class="btn" id="reopen">重新开放</button>' : '')
+          : '<button class="btn" id="close">关闭帖子</button>'}
+        <button class="btn danger" id="delete">删除</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>${p.kind === 'driver' ? '搭车申请' : '愿意载你的车主'}（${requests.length}）</h2>
+      ${reqHtml}
+    </div>`;
+}
+
+function visitorPanel(p, data, past) {
+  const r = data.my_request;
+  const actionWord = p.kind === 'driver' ? '申请搭车' : '我可以载你';
+  if (r && (r.status === 'pending' || r.status === 'accepted')) {
+    return `
+      <div class="card">
+        <div class="row between"><h2 style="margin:0">我的${p.kind === 'driver' ? '申请' : '邀约'}</h2>${REQ_STATUS[r.status]}</div>
+        ${r.message ? `<p>“${esc(r.message)}”</p>` : ''}
+        ${r.status === 'pending' ? '<p class="muted">等对方确认后，你们就能看到彼此的联系方式。</p>' : ''}
+        ${r.status === 'accepted' ? contactBlock(data.owner_contact, `${p.owner.name} 的联系方式`) : ''}
+        <div class="actions" style="margin-top:10px">
+          <button class="btn danger sm" data-req="${r.id}" data-act="cancel">取消${p.kind === 'driver' ? '申请' : '邀约'}</button>
+        </div>
+      </div>`;
+  }
+  if (r && r.status === 'declined') {
+    return '<div class="card"><div class="row between"><span>对方婉拒了你的申请。</span>' + REQ_STATUS.declined + '</div></div>';
+  }
+  if (p.status !== 'open' || past) {
+    return '<div class="card muted">这个帖子已经关闭或过期了。</div>';
+  }
+  if (p.kind === 'driver' && p.seats_left === 0) {
+    return '<div class="card muted">已经满座了。</div>';
+  }
+  if (!profileComplete()) {
+    return `<div class="card"><div class="notice">先在 <a href="#/me">我的资料</a> 里填写电话或微信号，再来${actionWord}。</div></div>`;
+  }
+  if (p.kind === 'rider' && !data.viewer.has_vehicle) {
+    return `<div class="card"><div class="notice">要载这位乘客，请先在 <a href="#/me">我的资料</a> 里添加车辆信息。</div></div>`;
+  }
+  const seatOptions = p.kind === 'driver'
+    ? Array.from({ length: p.seats_left }, (_, i) => `<option value="${i + 1}">${i + 1} 人</option>`).join('')
+    : '';
+  return `
+    <form class="card form" id="request-form">
+      <h2 style="margin:0">${actionWord}</h2>
+      ${p.kind === 'driver' ? `<label class="field">人数<select name="seats">${seatOptions}</select></label>` : ''}
+      <label class="field">给对方留言 <span class="hint">可选，比如具体上车点、行李多少</span>
+        <textarea name="message" maxlength="300" placeholder="你好，我想..."></textarea></label>
+      <div><button class="btn primary" type="submit">${actionWord}</button></div>
+      <div class="small muted">对方接受后，双方可以看到彼此的电话、微信和二维码。</div>
+    </form>`;
+}
+
+function bindPostPage(p) {
+  const reload = () => router();
+  const form = document.getElementById('request-form');
+  if (form) {
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(form);
+      const btn = form.querySelector('button[type=submit]');
+      btn.disabled = true;
+      try {
+        await api(`/posts/${p.id}/requests`, {
+          method: 'POST',
+          body: { seats: Number(fd.get('seats') || 1), message: fd.get('message') },
+        });
+        toast('已发送，等对方确认');
+        reload();
+      } catch (err) { toast(err.message, true); btn.disabled = false; }
+    });
+  }
+  app.querySelectorAll('[data-req]').forEach((b) => b.addEventListener('click', async () => {
+    const act = b.dataset.act;
+    const confirmText = { decline: '确定婉拒/取消这位吗？', cancel: '确定取消吗？' }[act];
+    if (confirmText && !confirm(confirmText)) return;
+    b.disabled = true;
+    try {
+      await api(`/requests/${b.dataset.req}/${act}`, { method: 'POST' });
+      toast({ accept: '已接受，可以联系对方了', decline: '已处理', cancel: '已取消' }[act]);
+      reload();
+    } catch (err) { toast(err.message, true); b.disabled = false; }
+  }));
+  const on = (id, fn) => document.getElementById(id)?.addEventListener('click', fn);
+  const setStatus = async (status) => {
+    try { await api(`/posts/${p.id}/status`, { method: 'POST', body: { status } }); toast(status === 'open' ? '已重新开放' : '已关闭'); reload(); }
+    catch (err) { toast(err.message, true); }
+  };
+  on('close', () => setStatus('closed'));
+  on('reopen', () => setStatus('open'));
+  on('delete', async () => {
+    if (!confirm('删除后无法恢复，相关申请也会一起删除。确定删除？')) return;
+    try { await api(`/posts/${p.id}`, { method: 'DELETE' }); toast('已删除'); location.hash = '#/mine'; }
+    catch (err) { toast(err.message, true); }
+  });
+}
+
+async function formPage({ editId, query }) {
+  requireLogin();
+  let base = null;
+  let mode = 'new';
+  if (editId) {
+    const d = await api(`/posts/${editId}`);
+    if (!d.viewer?.is_owner) throw new Error('只能编辑自己的帖子');
+    base = d.post; mode = 'edit';
+  } else if (query?.get('from')) {
+    const d = await api(`/posts/${query.get('from')}`);
+    base = d.post; mode = 'repost';
+  }
+  const hasVehicle = !!state.vehicle;
+  let kind = base?.kind || query?.get('kind') || (hasVehicle ? 'driver' : 'rider');
+  if (kind === 'driver' && !hasVehicle && mode !== 'edit') kind = 'rider';
+
+  const title = { new: '发布行程', edit: '编辑帖子', repost: '再发一次' }[mode];
+  const departValue = mode === 'edit' && base ? toLocalInput(base.depart_at) : '';
+  const minValue = toLocalInput(new Date().toISOString());
+
+  app.innerHTML = `
+    <h1>${title}</h1>
+    ${!profileComplete() ? '<div class="notice" style="margin-bottom:12px">发布前请先在 <a href="#/me">我的资料</a> 里填写电话或微信号。</div>' : ''}
+    ${mode === 'repost' ? `<div class="notice info" style="margin-bottom:12px">已帮你填好上次的内容（上次出发：${esc(fmtTime(base.depart_at))}），改一下时间就能发布。</div>` : ''}
+    ${mode === 'edit' && isPast(base.depart_at) ? '<div class="notice" style="margin-bottom:12px">原出发时间已过，请改成新的时间。</div>' : ''}
+    <form class="card form" id="post-form">
+      <div>
+        <div class="field" style="margin-bottom:6px;font-weight:500">我是</div>
+        <div class="seg" id="kind-seg">
+          <button type="button" data-kind="driver" ${!hasVehicle || mode === 'edit' ? 'disabled' : ''} class="${kind === 'driver' ? 'on' : ''}">🚗 车主，找乘客</button>
+          <button type="button" data-kind="rider" ${mode === 'edit' ? 'disabled' : ''} class="${kind === 'rider' ? 'on' : ''}">🙋 乘客，找车</button>
+        </div>
+        ${!hasVehicle && mode !== 'edit' ? '<div class="small muted" style="margin-top:6px">想以车主身份发布？先去 <a href="#/me">我的资料</a> 添加车辆。</div>' : ''}
+      </div>
+      <div class="two">
+        <label class="field">出发地<input name="origin" required maxlength="80" placeholder="例如：UIUC 主校区" value="${esc(base?.origin)}"></label>
+        <label class="field">目的地<input name="destination" required maxlength="80" placeholder="例如：芝加哥 O'Hare 机场" value="${esc(base?.destination)}"></label>
+      </div>
+      <div class="two">
+        <label class="field">出发时间<input name="depart_at" type="datetime-local" required min="${minValue}" value="${departValue}"></label>
+        <label class="field"><span id="seats-label"></span><input name="seats" type="number" required min="1" value="${esc(base?.seats ?? 1)}"></label>
+      </div>
+      <label class="field">价格 <span class="hint">可选，例如「$20/人」「AA 油费」「面议」</span>
+        <input name="price" maxlength="40" value="${esc(base?.price)}"></label>
+      <label class="field">备注 <span class="hint">可选，上车点、行李、是否可以中途停靠等</span>
+        <textarea name="notes" maxlength="500">${esc(base?.notes)}</textarea></label>
+      <div class="actions">
+        <button class="btn primary" type="submit">${mode === 'edit' ? '保存修改' : '发布'}</button>
+        <a class="btn" href="${mode === 'edit' ? `#/post/${base.id}` : '#/'}">取消</a>
+      </div>
+    </form>`;
+
+  const form = document.getElementById('post-form');
+  const seatsInput = form.elements.seats;
+  const applyKind = () => {
+    form.querySelectorAll('#kind-seg button').forEach((b) => b.classList.toggle('on', b.dataset.kind === kind));
+    const max = kind === 'driver' ? (state.vehicle?.seats || 8) : 8;
+    document.getElementById('seats-label').innerHTML = kind === 'driver'
+      ? `空座数 <span class="hint">最多 ${max}（按你的车辆设置）</span>`
+      : '人数 <span class="hint">一共几个人坐车</span>';
+    seatsInput.max = max;
+  };
+  form.querySelectorAll('#kind-seg button').forEach((b) => b.addEventListener('click', () => {
+    if (b.disabled) return; kind = b.dataset.kind; applyKind();
+  }));
+  applyKind();
+
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(form);
+    const body = {
+      kind,
+      origin: fd.get('origin'),
+      destination: fd.get('destination'),
+      depart_at: fd.get('depart_at') ? new Date(fd.get('depart_at')).toISOString() : '',
+      seats: Number(fd.get('seats')),
+      price: fd.get('price'),
+      notes: fd.get('notes'),
+    };
+    const btn = form.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      if (mode === 'edit') {
+        await api(`/posts/${base.id}`, { method: 'PUT', body });
+        toast('已保存');
+        location.hash = `#/post/${base.id}`;
+      } else {
+        const { id } = await api('/posts', { method: 'POST', body });
+        toast('发布成功');
+        location.hash = `#/post/${id}`;
+      }
+    } catch (err) { toast(err.message, true); btn.disabled = false; }
+  });
+}
+
+async function profilePage(query) {
+  requireLogin();
+  await loadMe();
+  const me = state.me;
+  const v = state.vehicle;
+  app.innerHTML = `
+    <h1>我的资料</h1>
+    ${query.get('welcome') ? '<div class="notice info" style="margin-bottom:12px">👋 欢迎！先填一下联系方式，别人接受你的申请后才能联系到你。有车的话顺便加上车辆信息。</div>' : ''}
+    <div class="stack">
+      <div class="card row">
+        ${avatar(me.avatar_url, me.display_name, 'lg')}
+        <div class="grow"><strong>${esc(me.display_name)}</strong><div class="muted small">${esc(me.email)}（Google 账号）</div></div>
+        <button class="btn sm" id="logout">退出登录</button>
+      </div>
+
+      <form class="card form" id="profile-form">
+        <h2 style="margin:0">基本信息</h2>
+        <label class="field">昵称<input name="display_name" required maxlength="40" value="${esc(me.display_name)}"></label>
+        <div class="two">
+          <label class="field">电话<input name="phone" type="tel" maxlength="30" placeholder="+1 217 555 0123" value="${esc(me.phone)}"></label>
+          <label class="field">微信号<input name="wechat_id" maxlength="50" value="${esc(me.wechat_id)}"></label>
+        </div>
+        <label class="field">一句话介绍 <span class="hint">可选，比如学校/专业、是否抽烟、喜欢安静</span>
+          <textarea name="bio" maxlength="300">${esc(me.bio)}</textarea></label>
+        <div class="small muted">🔒 电话、微信和二维码只有在你和对方互相确认之后，对方才能看到。</div>
+        <div><button class="btn primary" type="submit">保存</button></div>
+      </form>
+
+      <div class="card">
+        <h2>微信二维码</h2>
+        <div class="row" style="align-items:flex-start">
+          ${me.qr_url ? `<img class="qr-preview" src="${esc(me.qr_url)}" alt="我的微信二维码">` : '<div class="qr-preview row" style="justify-content:center;color:var(--muted)">未上传</div>'}
+          <div class="stack grow">
+            <label class="btn" style="width:max-content">${me.qr_url ? '更换图片' : '上传图片'}
+              <input type="file" id="qr-file" accept="image/png,image/jpeg,image/webp,image/gif" hidden></label>
+            ${me.qr_url ? '<button class="btn danger sm" id="qr-delete" style="width:max-content">删除二维码</button>' : ''}
+            <div class="small muted">PNG / JPG / WebP，2MB 以内。</div>
+          </div>
+        </div>
+      </div>
+
+      <form class="card form" id="vehicle-form">
+        <label class="check"><input type="checkbox" id="has-car" ${v ? 'checked' : ''}> 我有车，可以当车主</label>
+        <div id="vehicle-fields" class="form ${v ? '' : 'hidden'}">
+          <div class="two">
+            <label class="field">车型<input name="make_model" maxlength="60" placeholder="例如：Toyota Camry 2020" value="${esc(v?.make_model)}"></label>
+            <label class="field">颜色<input name="color" maxlength="20" placeholder="例如：白色" value="${esc(v?.color)}"></label>
+          </div>
+          <div class="two">
+            <label class="field">可载乘客数 <span class="hint">不含司机</span><input name="seats" type="number" min="1" max="12" value="${esc(v?.seats ?? 4)}"></label>
+            <label class="field">车牌号 <span class="hint">确认后才对乘客显示</span><input name="plate" maxlength="20" value="${esc(v?.plate)}"></label>
+          </div>
+          <div class="actions">
+            <button class="btn primary" type="submit">保存车辆</button>
+            ${v ? '<button class="btn danger" type="button" id="vehicle-delete">删除车辆</button>' : ''}
+          </div>
+        </div>
+      </form>
+    </div>`;
+
+  document.getElementById('logout').addEventListener('click', async () => {
+    await fetch('/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    state.me = null; state.vehicle = null;
+    location.hash = '#/';
+  });
+
+  const pf = document.getElementById('profile-form');
+  pf.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(pf);
+    try {
+      await api('/me', { method: 'PUT', body: Object.fromEntries(fd) });
+      await loadMe();
+      renderNav('/me');
+      toast('已保存');
+    } catch (err) { toast(err.message, true); }
+  });
+
+  document.getElementById('qr-file').addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) { toast('图片不能超过 2MB', true); return; }
+    try { await api('/me/qr', { method: 'PUT', raw: file }); toast('二维码已上传'); router(); }
+    catch (err) { toast(err.message, true); }
+  });
+  document.getElementById('qr-delete')?.addEventListener('click', async () => {
+    if (!confirm('确定删除二维码？')) return;
+    try { await api('/me/qr', { method: 'DELETE' }); toast('已删除'); router(); }
+    catch (err) { toast(err.message, true); }
+  });
+
+  const vf = document.getElementById('vehicle-form');
+  const fields = document.getElementById('vehicle-fields');
+  document.getElementById('has-car').addEventListener('change', (e) => {
+    fields.classList.toggle('hidden', !e.target.checked);
+    if (!e.target.checked && v) toast('取消勾选不会删除车辆，如需删除请点「删除车辆」');
+  });
+  vf.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(vf);
+    try {
+      await api('/me/vehicle', { method: 'PUT', body: { ...Object.fromEntries(fd), seats: Number(fd.get('seats')) } });
+      toast('车辆已保存');
+      router();
+    } catch (err) { toast(err.message, true); }
+  });
+  document.getElementById('vehicle-delete')?.addEventListener('click', async () => {
+    if (!confirm('确定删除车辆信息？')) return;
+    try { await api('/me/vehicle', { method: 'DELETE' }); toast('已删除'); router(); }
+    catch (err) { toast(err.message, true); }
+  });
+}
+
+async function minePage(query) {
+  requireLogin();
+  const tab = query.get('tab') === 'requests' ? 'requests' : 'posts';
+  const tabs = `
+    <div class="seg" style="margin-bottom:14px">
+      <button type="button" class="${tab === 'posts' ? 'on' : ''}" onclick="location.hash='#/mine'">我发布的</button>
+      <button type="button" class="${tab === 'requests' ? 'on' : ''}" onclick="location.hash='#/mine?tab=requests'">我申请的</button>
+    </div>`;
+
+  if (tab === 'posts') {
+    const { posts } = await api('/my/posts');
+    const list = posts.map((p) => `
+      <div class="card">
+        <div class="row between">${kindBadge(p.kind)}${postStatusBadge(p)}</div>
+        <a href="#/post/${p.id}" style="color:inherit"><div class="post-card"><div class="route">${esc(p.origin)}<span class="arrow">→</span>${esc(p.destination)}</div></div></a>
+        <div class="meta row small muted" style="gap:4px 14px">
+          <span>🕐 ${esc(fmtTime(p.depart_at))}</span><span>👥 ${esc(seatsText(p))}</span>
+          ${p.pending_count ? `<span class="badge warn">${p.pending_count} 条新申请</span>` : ''}
+        </div>
+        <div class="actions" style="margin-top:10px">
+          <a class="btn sm" href="#/post/${p.id}">查看</a>
+          <a class="btn sm" href="#/edit/${p.id}">编辑</a>
+          <a class="btn sm" href="#/new?from=${p.id}">🔁 再发一次</a>
+        </div>
+      </div>`).join('');
+    return `<h1>我的帖子</h1>${tabs}<div class="stack">${list || '<div class="card empty">还没有发布过。<br><br><a class="btn primary" href="#/new">发布第一条</a></div>'}</div>`;
+  }
+
+  const { requests } = await api('/my/requests');
+  const list = requests.map((r) => `
+    <div class="card">
+      <div class="row between">${kindBadge(r.post.kind)}${REQ_STATUS[r.status] || ''}</div>
+      <a href="#/post/${r.post.id}" style="color:inherit"><div class="post-card"><div class="route">${esc(r.post.origin)}<span class="arrow">→</span>${esc(r.post.destination)}</div></div></a>
+      <div class="meta row small muted" style="gap:4px 14px">
+        <span>🕐 ${esc(fmtTime(r.post.depart_at))}</span>
+        <span class="row" style="gap:6px">${avatar(r.post.owner.avatar, r.post.owner.name)}${esc(r.post.owner.name)}</span>
+      </div>
+      ${r.owner_contact ? `<div style="margin-top:10px">${contactBlock(r.owner_contact, `${r.post.owner.name} 的联系方式`)}</div>` : ''}
+    </div>`).join('');
+  return `<h1>我的帖子</h1>${tabs}<div class="stack">${list || '<div class="card empty">还没有申请过别人的行程。<br><br><a href="#/">去看看</a></div>'}</div>`;
+}
+
+// ---------- boot ----------
+
+window.addEventListener('hashchange', router);
+(async () => {
+  try { await loadMe(); } catch { /* offline or server error: continue as guest */ }
+  router();
+})();

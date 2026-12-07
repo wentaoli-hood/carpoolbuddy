@@ -1,0 +1,82 @@
+# CarpoolBuddy 拼车
+
+车主和乘客都能发布行程、互相选择的拼车小站。跑在 Cloudflare 免费套餐上：
+
+| 部分 | 用的服务 |
+|---|---|
+| 网页 + API | Cloudflare Workers（静态页面放在 `public/`，后端在 `src/`） |
+| 数据库 | Cloudflare D1（`carpoolbuddy`） |
+| 微信二维码图片 | Cloudflare R2（`carpoolbuddy-uploads`） |
+| 登录 | Google OAuth |
+
+## 功能
+
+- **Google 登录**。第一次登录会先跳到「我的资料」，让用户填联系方式。
+- **用户资料**：昵称、电话、微信号、微信二维码、一句话介绍。勾选「我有车」后还能填车型、颜色、可载人数、车牌号。
+- **发帖**：车主发「找乘客」（空座数不能超过车辆座位数），乘客发「找车」（几个人）。
+- **互相选择**：乘客可以申请车主的帖子，车主也可以向乘客的帖子发邀约。发帖人选择「接受」或「婉拒」，申请人可以取消。
+- **隐私**：电话、微信、二维码和车牌，只有在双方确认之后才对彼此可见。二维码图片也有权限检查。
+- **旧帖**：「我的帖子」里可以编辑、关闭、重新开放、删除，也可以「再发一次」（带上原来的内容，改个时间就能重新发布）。
+- 首页可以按类型、出发地、目的地、日期筛选。过期或已关闭的帖子不会出现在首页。
+
+## 本地开发
+
+```bash
+npm install
+cp .dev.vars.example .dev.vars        # 本地用的密钥 / 开关
+npm run db:migrate:local              # 在本地 D1 里建表
+npm run dev                           # http://localhost:8787
+```
+
+`.dev.vars` 里设置 `DEV_LOGIN=1` 后，登录页会出现「以 Alice / Bob / Carol 登录」按钮，不用 Google 就能测试多用户流程。这个开关**只在 localhost 生效**，线上不会出现。
+
+> 如果 `npm install` 报 `UNABLE_TO_GET_ISSUER_CERT_LOCALLY`，说明 Node 不认你系统的证书。可以这样处理：
+> `security find-certificate -a -p /System/Library/Keychains/SystemRootCertificates.keychain > ~/roots.pem`
+> 然后执行 `NODE_EXTRA_CA_CERTS=~/roots.pem npm install --cafile ~/roots.pem`。
+
+## 配置 Google 登录
+
+1. 打开 [Google Cloud Console](https://console.cloud.google.com/)，新建一个项目。
+2. 进入 **APIs & Services → OAuth consent screen**：User type 选 **External**，填好应用名称和支持邮箱，scopes 用默认的（email、profile、openid）。测试阶段要把自己加进 Test users；正式开放前点 **Publish app**。
+3. 进入 **APIs & Services → Credentials → Create credentials → OAuth client ID**：
+   - Application type：**Web application**
+   - Authorized redirect URIs 添加这两个：
+     - `https://carpoolbuddy.<你的子域>.workers.dev/auth/google/callback`
+     - `http://localhost:8787/auth/google/callback`
+4. 把得到的 Client ID 和 Client Secret：
+   - 填进本地的 `.dev.vars`（`GOOGLE_CLIENT_ID=...`、`GOOGLE_CLIENT_SECRET=...`）
+   - 线上用下面「部署」一节里的 `wrangler secret put` 设置
+
+## 部署到 Cloudflare
+
+D1 数据库、R2 存储桶和线上的表都已经建好了（迁移 `0001_init.sql` 已记录为已执行）。
+
+```bash
+npx wrangler login                          # 在浏览器里授权一次
+npx wrangler secret put GOOGLE_CLIENT_ID     # 粘贴 Client ID
+npx wrangler secret put GOOGLE_CLIENT_SECRET # 粘贴 Client Secret
+npm run deploy
+```
+
+部署后的地址是 `https://carpoolbuddy.<你的子域>.workers.dev`。
+
+以后改了表结构：在 `migrations/` 里新建 `0002_xxx.sql`，然后执行 `npm run db:migrate:remote`。
+
+### 可选：push 到 GitHub 自动部署
+
+在 Cloudflare 后台打开 **Workers & Pages → carpoolbuddy → Settings → Builds → Connect**，选择 GitHub 仓库，Deploy command 填 `npx wrangler deploy`。之后每次 push 到 main 分支都会自动部署。
+
+## 代码结构
+
+```
+migrations/0001_init.sql   表结构：users / vehicles / sessions / posts / requests
+src/index.js               入口：路由、CSRF 来源检查、安全响应头
+src/auth.js                Google OAuth、本地开发登录、会话（HttpOnly cookie，库里只存 token 的 SHA-256）
+src/api.js                 所有 /api 接口：资料、车辆、二维码、帖子、申请
+src/util.js                小工具函数
+public/                    前端单页应用（原生 JS，不需要构建）
+```
+
+## 免费额度（大概）
+
+Workers 每天 10 万次请求；D1 5GB 存储、每天 500 万行读 / 10 万行写；R2 10GB 存储，下载不收流量费。小型拼车站完全够用。

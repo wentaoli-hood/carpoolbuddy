@@ -1,0 +1,32 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "carpoolbuddy",
+  "main": "src/index.js",
+  "compatibility_date": "2026-10-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "carpoolbuddy",
+      "database_id": "c68cd09f-1ac2-4d34-a3ef-89be2735a8eb",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "UPLOADS",
+      "bucket_name": "carpoolbuddy-uploads"
+    }
+  ],
+  "observability": {
+    "enabled": true
+  }
+  // Secrets (set with `npx wrangler secret put <NAME>` or in the dashboard):
+  //   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET
+  // Local development reads them from .dev.vars (see .dev.vars.example).
+}
