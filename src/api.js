@@ -2,6 +2,9 @@ import { HttpError, json, readJson, str, int, nowIso, newId } from './util.js';
 import { devLoginEnabled } from './auth.js';
 import { isAdmin } from './admin.js';
 import {
+  creditState, warningOf, requireActive, deductCredit, restoreCredit, APPEAL_MS,
+} from './credit.js';
+import {
   CITIES, CATEGORIES, RESORTS, OTHER_RESORT, isCity, isCategory, findResort,
 } from './catalog.js';
 
@@ -9,6 +12,10 @@ const MAX_QR_BYTES = 2 * 1024 * 1024;
 const QR_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
 // Posts stay visible in the public list until this long after departure.
 const LIST_GRACE_MS = 60 * 60 * 1000;
+// A confirmed ride can be reported until this long after departure.
+const REPORT_AFTER_MS = 3 * 86400_000;
+const MAX_EVIDENCE = 4;
+const MAX_EVIDENCE_BYTES = 5 * 1024 * 1024;
 
 function cityField(value, { required }) {
   if (value == null || value === '') {
@@ -57,6 +64,11 @@ export async function handleApi(request, env, url, user) {
   if ((p = route('GET', 'my/requests'))) return myRequests(ctx);
   if ((p = route('GET', 'my/trips'))) return myTrips(ctx);
 
+  if ((p = route('GET', 'credit'))) return myCredit(ctx);
+  if ((p = route('POST', 'reports'))) return createReport(ctx);
+  if ((p = route('POST', 'reports/:id/appeal'))) return appealReport(ctx, p.id);
+  if ((p = route('GET', 'reports/:id/files/:kind/:i'))) return reportFile(ctx, p.id, p.kind, p.i);
+
   throw new HttpError(404, '接口不存在');
 }
 
@@ -94,6 +106,8 @@ async function canSeeContacts(env, a, b) {
 
 const POST_SELECT = `
   SELECT p.*, u.display_name AS owner_name, u.avatar_url AS owner_avatar,
+         u.credit AS o_credit, u.credit_at AS o_credit_at, u.ban_count AS o_ban_count,
+         u.banned_until AS o_banned_until, u.blacklisted_at AS o_blacklisted_at,
          v.make_model AS vehicle_model, v.color AS vehicle_color,
          (SELECT COALESCE(SUM(r.seats), 0) FROM requests r
             WHERE r.post_id = p.id AND r.status = 'accepted') AS accepted_seats,
@@ -122,7 +136,15 @@ function shapePost(row) {
     status: row.status,
     created_at: row.created_at,
     updated_at: row.updated_at,
-    owner: { id: row.user_id, name: row.owner_name, avatar: row.owner_avatar },
+    owner: {
+      id: row.user_id,
+      name: row.owner_name,
+      avatar: row.owner_avatar,
+      warning: warningOf({
+        credit: row.o_credit, credit_at: row.o_credit_at, ban_count: row.o_ban_count,
+        banned_until: row.o_banned_until, blacklisted_at: row.o_blacklisted_at,
+      }),
+    },
     vehicle: row.kind === 'driver' && row.vehicle_model
       ? { model: row.vehicle_model, color: row.vehicle_color }
       : null,
@@ -203,6 +225,10 @@ async function getMe({ env, url, user }) {
   };
   if (!user) return json({ user: null, vehicle: null, config });
   const vehicle = await getVehicle(env, user.id);
+  const appeals = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM reports WHERE reported_id = ? AND status = 'active' AND appeal_deadline > ?",
+  ).bind(user.id, nowIso()).first();
+  const { anchor, ...credit } = creditState(user);
   return json({
     user: {
       id: user.id,
@@ -215,6 +241,9 @@ async function getMe({ env, url, user }) {
       bio: user.bio,
       qr_url: qrUrl(user),
       is_admin: isAdmin(env, url, user),
+      login: String(user.google_sub).startsWith('pw:') ? 'password' : 'google',
+      credit,
+      open_appeals: appeals.n,
     },
     vehicle: vehicle
       ? { make_model: vehicle.make_model, color: vehicle.color, seats: vehicle.seats, plate: vehicle.plate }
@@ -311,8 +340,12 @@ async function getQr({ env, user }, targetId) {
 
 async function listPosts({ env, url }) {
   const q = url.searchParams;
-  const where = ["p.status = 'open'", 'p.depart_at >= ?'];
-  const binds = [new Date(Date.now() - LIST_GRACE_MS).toISOString()];
+  const where = [
+    "p.status = 'open'", 'p.depart_at >= ?',
+    // Banned / blacklisted users' posts are hidden while they're restricted.
+    'u.blacklisted_at IS NULL', '(u.banned_until IS NULL OR u.banned_until <= ?)',
+  ];
+  const binds = [new Date(Date.now() - LIST_GRACE_MS).toISOString(), nowIso()];
 
   const kind = q.get('kind');
   if (kind === 'driver' || kind === 'rider') { where.push('p.kind = ?'); binds.push(kind); }
@@ -356,6 +389,7 @@ async function getPost({ env, user }, id) {
   if (isOwner) {
     const { results } = await env.DB.prepare(
       `SELECT r.*, u.display_name, u.avatar_url, u.phone, u.wechat_id, u.wechat_qr_key, u.bio,
+              u.credit, u.credit_at, u.ban_count, u.banned_until, u.blacklisted_at,
               v.make_model, v.color, v.plate
        FROM requests r JOIN users u ON u.id = r.user_id
        LEFT JOIN vehicles v ON v.user_id = r.user_id
@@ -368,7 +402,7 @@ async function getPost({ env, user }, id) {
       message: r.message,
       status: r.status,
       created_at: r.created_at,
-      user: { id: r.user_id, name: r.display_name, avatar: r.avatar_url, bio: r.bio },
+      user: { id: r.user_id, name: r.display_name, avatar: r.avatar_url, bio: r.bio, warning: warningOf(r) },
       // On a rider post the requester is a driver offering a ride: show their car.
       vehicle: row.kind === 'rider' && r.make_model
         ? { model: r.make_model, color: r.color, plate: r.status === 'accepted' ? r.plate : null }
@@ -396,6 +430,7 @@ async function getPost({ env, user }, id) {
 
 async function createPost({ env, request, user }) {
   requireUser(user);
+  requireActive(user);
   requireContact(user);
   const body = await readJson(request);
   const data = parsePostBody(body, { vehicle: await getVehicle(env, user.id) });
@@ -411,6 +446,7 @@ async function createPost({ env, request, user }) {
 
 async function updatePost(ctx, id) {
   const row = await loadOwnPost(ctx, id);
+  requireActive(ctx.user);
   const body = await readJson(ctx.request);
   const data = parsePostBody({ ...body, kind: row.kind }, { vehicle: await getVehicle(ctx.env, ctx.user.id) });
   if (row.kind === 'driver' && data.seats < row.accepted_seats) {
@@ -428,6 +464,7 @@ async function setPostStatus(ctx, id) {
   const row = await loadOwnPost(ctx, id);
   const { status } = await readJson(ctx.request);
   if (status !== 'open' && status !== 'closed') throw new HttpError(400, '状态不对');
+  if (status === 'open') requireActive(ctx.user);
   if (status === 'open' && Date.parse(row.depart_at) < Date.now()) {
     throw new HttpError(400, '出发时间已经过了，请先编辑时间，或者用「再发一次」');
   }
@@ -437,7 +474,14 @@ async function setPostStatus(ctx, id) {
 }
 
 async function deletePost(ctx, id) {
-  await loadOwnPost(ctx, id);
+  const row = await loadOwnPost(ctx, id);
+  // Keep confirmed rides around while the other side can still report a no-show.
+  if (Date.parse(row.depart_at) + REPORT_AFTER_MS > Date.now()) {
+    const confirmed = await ctx.env.DB.prepare(
+      'SELECT 1 FROM requests WHERE post_id = ? AND accepted_at IS NOT NULL LIMIT 1',
+    ).bind(id).first();
+    if (confirmed) throw new HttpError(400, '这个行程有确认过的同行人，出发 3 天内不能删除，可以先关闭帖子');
+  }
   await ctx.env.DB.prepare('DELETE FROM posts WHERE id = ?').bind(id).run();
   return json({ ok: true });
 }
@@ -454,6 +498,7 @@ async function myPosts({ env, user }) {
 
 async function createRequest({ env, request, user }, postId) {
   requireUser(user);
+  requireActive(user);
   requireContact(user);
   const row = await loadPost(env, postId);
   if (row.user_id === user.id) throw new HttpError(400, '不能申请自己的帖子');
@@ -499,6 +544,7 @@ async function requestAction({ env, user }, id, action) {
 
   if (action === 'accept') {
     if (!isOwner) throw new HttpError(403, '只有发帖人可以操作');
+    requireActive(user);
     if (r.status !== 'pending') throw new HttpError(400, '这条申请已经处理过了');
     if (post.kind === 'driver' && post.seats - post.accepted_seats < r.seats) {
       throw new HttpError(400, '剩余座位不够了');
@@ -515,8 +561,10 @@ async function requestAction({ env, user }, id, action) {
   } else {
     throw new HttpError(404, '接口不存在');
   }
-  await env.DB.prepare('UPDATE requests SET status = ?, updated_at = ? WHERE id = ?')
-    .bind(next, nowIso(), id).run();
+  const now = nowIso();
+  await env.DB.prepare(
+    'UPDATE requests SET status = ?, updated_at = ?, accepted_at = CASE WHEN ? = \'accepted\' THEN ? ELSE accepted_at END WHERE id = ?',
+  ).bind(next, now, next, now, id).run();
   return json({ ok: true, status: next });
 }
 
@@ -569,7 +617,8 @@ async function myTrips({ env, user }) {
     ).bind(me),
     // Everyone confirmed on those posts, with their contact and car.
     env.DB.prepare(
-      `SELECT r.post_id, r.user_id, r.seats, u.display_name, u.avatar_url, u.phone, u.wechat_id, u.wechat_qr_key,
+      `SELECT r.id AS request_id, r.post_id, r.user_id, r.seats, u.display_name, u.avatar_url, u.phone, u.wechat_id, u.wechat_qr_key,
+              u.credit, u.credit_at, u.ban_count, u.banned_until, u.blacklisted_at,
               v.make_model, v.color, v.plate
        FROM requests r JOIN users u ON u.id = r.user_id
        LEFT JOIN vehicles v ON v.user_id = r.user_id
@@ -580,6 +629,7 @@ async function myTrips({ env, user }) {
     // Owners of posts I was confirmed on.
     env.DB.prepare(
       `SELECT u.id, u.display_name, u.avatar_url, u.phone, u.wechat_id, u.wechat_qr_key,
+              u.credit, u.credit_at, u.ban_count, u.banned_until, u.blacklisted_at,
               v.make_model, v.color, v.plate
        FROM users u LEFT JOIN vehicles v ON v.user_id = u.id
        WHERE u.id IN (SELECT p.user_id FROM posts p JOIN requests r ON r.post_id = p.id
@@ -591,9 +641,11 @@ async function myTrips({ env, user }) {
   for (const a of accepted.results) (byPost[a.post_id] ||= []).push(a);
   const ownerById = Object.fromEntries(owners.results.map((o) => [o.id, o]));
 
-  const person = (u, id, role, { seats, withCar } = {}) => ({
+  const person = (u, id, role, { seats, withCar, requestId } = {}) => ({
     id,
     role,
+    request_id: requestId ?? u.request_id ?? null,
+    warning: warningOf(u),
     name: u.display_name,
     avatar: u.avatar_url,
     seats: seats ?? null,
@@ -626,11 +678,11 @@ async function myTrips({ env, user }) {
         role = 'rider';
         seats = mine?.seats ?? 1;
         otherPassengers = confirmed.filter((a) => a.user_id !== me).reduce((s, a) => s + a.seats, 0);
-        companions = owner ? [person(owner, row.user_id, 'driver', { withCar: true })] : [];
+        companions = owner ? [person(owner, row.user_id, 'driver', { withCar: true, requestId: mine?.request_id })] : [];
       } else {
         // I'm the confirmed driver for someone's rider post.
         role = 'driver';
-        companions = owner ? [person(owner, row.user_id, 'passenger', { seats: row.seats })] : [];
+        companions = owner ? [person(owner, row.user_id, 'passenger', { seats: row.seats, requestId: mine?.request_id })] : [];
       }
     }
     return {
@@ -644,4 +696,204 @@ async function myTrips({ env, user }) {
     };
   });
   return json({ trips });
+}
+
+// ---------- credit & reports ----------
+
+const EVIDENCE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+
+async function readForm(request) {
+  const declared = Number(request.headers.get('content-length') || 0);
+  if (declared > MAX_EVIDENCE * MAX_EVIDENCE_BYTES + 100_000) throw new HttpError(413, '图片太大了');
+  try {
+    return await request.formData();
+  } catch {
+    throw new HttpError(400, '提交的内容格式不对');
+  }
+}
+
+/** Screenshots from a form: 1 to MAX_EVIDENCE images. */
+function evidenceFiles(form) {
+  const files = form.getAll('evidence').filter((f) => typeof f === 'object' && f && f.size > 0);
+  if (!files.length) throw new HttpError(400, '请至少上传一张截图作为证据（短信、微信聊天记录等）');
+  if (files.length > MAX_EVIDENCE) throw new HttpError(400, `最多上传 ${MAX_EVIDENCE} 张截图`);
+  for (const f of files) {
+    if (!EVIDENCE_TYPES.includes(String(f.type).toLowerCase())) throw new HttpError(400, '截图只支持 PNG / JPG / WebP / GIF');
+    if (f.size > MAX_EVIDENCE_BYTES) throw new HttpError(413, '每张截图不能超过 5MB');
+  }
+  return files;
+}
+
+async function putEvidence(env, reportId, prefix, files) {
+  const keys = [];
+  for (let i = 0; i < files.length; i++) {
+    const key = `evidence/${reportId}/${prefix}${i}-${newId().slice(0, 8)}`;
+    await env.UPLOADS.put(key, await files[i].arrayBuffer(), { httpMetadata: { contentType: files[i].type } });
+    keys.push(key);
+  }
+  return keys;
+}
+
+const parseKeys = (s) => { try { return JSON.parse(s || '[]'); } catch { return []; } };
+
+function shapeReport(r, viewerId) {
+  const now = Date.now();
+  const files = (kind, keys) => keys.map((_, i) => `/api/reports/${r.id}/files/${kind}/${i}`);
+  return {
+    id: r.id,
+    status: r.status,
+    effect: r.effect,
+    reason: r.reason,
+    created_at: r.created_at,
+    appeal_deadline: r.appeal_deadline,
+    can_appeal: r.reported_id === viewerId && r.status === 'active' && Date.parse(r.appeal_deadline) > now,
+    appeal_reason: r.appeal_reason,
+    appealed_at: r.appealed_at,
+    trip: r.trip ? JSON.parse(r.trip) : null,
+    evidence: files('report', parseKeys(r.evidence)),
+    appeal_evidence: files('appeal', parseKeys(r.appeal_evidence)),
+    reporter: { id: r.reporter_id, name: r.reporter_name ?? null },
+    reported: { id: r.reported_id, name: r.reported_name ?? null },
+  };
+}
+
+const REPORT_SELECT = `
+  SELECT x.*, a.display_name AS reporter_name, b.display_name AS reported_name
+  FROM reports x
+  LEFT JOIN users a ON a.id = x.reporter_id
+  LEFT JOIN users b ON b.id = x.reported_id`;
+
+async function myCredit({ env, user }) {
+  requireUser(user);
+  const since = new Date(Date.now() - REPORT_AFTER_MS).toISOString();
+  const [against, filed, reportable] = await env.DB.batch([
+    env.DB.prepare(`${REPORT_SELECT} WHERE x.reported_id = ? ORDER BY x.created_at DESC LIMIT 100`).bind(user.id),
+    env.DB.prepare(`${REPORT_SELECT} WHERE x.reporter_id = ? ORDER BY x.created_at DESC LIMIT 100`).bind(user.id),
+    // Confirmed rides (even if later cancelled) that I can still report.
+    env.DB.prepare(
+      `SELECT r.id AS request_id, r.status, r.user_id AS requester_id, p.id AS post_id, p.user_id AS owner_id,
+              p.kind, p.city, p.origin, p.destination, p.resort, p.depart_at,
+              ru.display_name AS requester_name, ru.avatar_url AS requester_avatar,
+              ou.display_name AS owner_name, ou.avatar_url AS owner_avatar
+       FROM requests r JOIN posts p ON p.id = r.post_id
+       JOIN users ru ON ru.id = r.user_id JOIN users ou ON ou.id = p.user_id
+       WHERE r.accepted_at IS NOT NULL AND (r.user_id = ?1 OR p.user_id = ?1) AND p.depart_at > ?2
+         AND NOT EXISTS (SELECT 1 FROM reports x WHERE x.request_id = r.id AND x.reporter_id = ?1)
+       ORDER BY p.depart_at DESC LIMIT 100`,
+    ).bind(user.id, since),
+  ]);
+  const { anchor, ...credit } = creditState(user);
+  return json({
+    credit,
+    against: against.results.map((r) => shapeReport(r, user.id)),
+    filed: filed.results.map((r) => shapeReport(r, user.id)),
+    reportable: reportable.results.map((r) => {
+      const iOwn = r.owner_id === user.id;
+      // The other side's role on this ride.
+      const otherIsDriver = iOwn ? r.kind === 'rider' : r.kind === 'driver';
+      return {
+        request_id: r.request_id,
+        status: r.status,
+        post: {
+          id: r.post_id, kind: r.kind, city: r.city, origin: r.origin, destination: r.destination,
+          resort: r.resort, depart_at: r.depart_at,
+        },
+        other: {
+          id: iOwn ? r.requester_id : r.owner_id,
+          name: iOwn ? r.requester_name : r.owner_name,
+          avatar: iOwn ? r.requester_avatar : r.owner_avatar,
+          role: otherIsDriver ? 'driver' : 'passenger',
+        },
+      };
+    }),
+  });
+}
+
+async function createReport({ env, request, user }) {
+  requireUser(user);
+  const form = await readForm(request);
+  const requestId = String(form.get('request_id') || '');
+  const reason = str(form.get('reason'), '违约经过', { max: 500, required: true });
+  const files = evidenceFiles(form);
+
+  const r = await env.DB.prepare(
+    `SELECT r.*, p.user_id AS owner_id, p.kind, p.city, p.origin, p.destination, p.resort, p.depart_at
+     FROM requests r JOIN posts p ON p.id = r.post_id WHERE r.id = ?`,
+  ).bind(requestId).first();
+  if (!r || !r.accepted_at) throw new HttpError(404, '没有找到这次确认过的拼车');
+  const iOwn = r.owner_id === user.id;
+  if (!iOwn && r.user_id !== user.id) throw new HttpError(403, '只能举报和你确认过拼车的人');
+  if (Date.parse(r.depart_at) + REPORT_AFTER_MS < Date.now()) throw new HttpError(400, '已经超过举报期限（出发后 3 天内）');
+  const reportedId = iOwn ? r.user_id : r.owner_id;
+  const dup = await env.DB.prepare('SELECT 1 FROM reports WHERE request_id = ? AND reporter_id = ?')
+    .bind(requestId, user.id).first();
+  if (dup) throw new HttpError(409, '这次拼车你已经举报过了');
+
+  const id = newId();
+  const keys = await putEvidence(env, id, 'r', files);
+  const { effect, stmt } = await deductCredit(env, reportedId);
+  const now = Date.now();
+  const trip = {
+    post_id: r.post_id, kind: r.kind, city: r.city, origin: r.origin,
+    destination: r.resort ? (findResort(r.resort)?.name ?? r.destination) : r.destination,
+    depart_at: r.depart_at,
+  };
+  try {
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO reports (id, request_id, post_id, reporter_id, reported_id, reason, evidence, status, effect,
+           appeal_deadline, trip, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
+      ).bind(id, requestId, r.post_id, user.id, reportedId, reason, JSON.stringify(keys), effect,
+        new Date(now + APPEAL_MS).toISOString(), JSON.stringify(trip), new Date(now).toISOString()),
+      ...(stmt ? [stmt] : []),
+    ]);
+  } catch (err) {
+    await env.UPLOADS.delete(keys);
+    if (String(err).includes('UNIQUE')) throw new HttpError(409, '这次拼车你已经举报过了');
+    throw err;
+  }
+  return json({ id, effect }, 201);
+}
+
+async function appealReport({ env, request, user }, id) {
+  requireUser(user);
+  const rep = await env.DB.prepare('SELECT * FROM reports WHERE id = ?').bind(id).first();
+  if (!rep || rep.reported_id !== user.id) throw new HttpError(404, '举报不存在');
+  if (rep.status !== 'active') throw new HttpError(400, '这条举报已经申诉过了');
+  if (Date.parse(rep.appeal_deadline) < Date.now()) throw new HttpError(400, '申诉期（2 天）已经过了');
+  const form = await readForm(request);
+  const reason = str(form.get('reason'), '申诉理由', { max: 500, required: true });
+  const files = evidenceFiles(form);
+  const keys = await putEvidence(env, id, 'a', files);
+  const stmt = await restoreCredit(env, user.id, rep.effect);
+  const [upd] = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE reports SET status = 'appealed', appeal_reason = ?, appeal_evidence = ?, appealed_at = ?
+       WHERE id = ? AND status = 'active'`,
+    ).bind(reason, JSON.stringify(keys), nowIso(), id),
+    ...(stmt ? [stmt] : []),
+  ]);
+  if (!upd.meta?.changes) throw new HttpError(409, '这条举报已经申诉过了');
+  return json({ ok: true });
+}
+
+async function reportFile({ env, url, user }, id, kind, i) {
+  requireUser(user);
+  const rep = await env.DB.prepare('SELECT * FROM reports WHERE id = ?').bind(id).first();
+  if (!rep) throw new HttpError(404, '文件不存在');
+  const allowed = rep.reporter_id === user.id || rep.reported_id === user.id || isAdmin(env, url, user);
+  if (!allowed) throw new HttpError(404, '文件不存在');
+  const keys = parseKeys(kind === 'appeal' ? rep.appeal_evidence : kind === 'report' ? rep.evidence : null);
+  const key = keys[Number(i)];
+  if (!key) throw new HttpError(404, '文件不存在');
+  const obj = await env.UPLOADS.get(key);
+  if (!obj) throw new HttpError(404, '文件不存在');
+  return new Response(obj.body, {
+    headers: {
+      'content-type': obj.httpMetadata?.contentType || 'application/octet-stream',
+      'cache-control': 'private, max-age=3600',
+      'x-content-type-options': 'nosniff',
+    },
+  });
 }

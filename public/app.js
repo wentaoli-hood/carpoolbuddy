@@ -9,9 +9,11 @@ const state = { me: null, vehicle: null, config: {} };
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => (
   { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-async function api(path, { method = 'GET', body, raw } = {}) {
+async function api(path, { method = 'GET', body, raw, form } = {}) {
   const opts = { method, credentials: 'same-origin', headers: {} };
-  if (raw) {
+  if (form) {
+    opts.body = form; // the browser sets the multipart content-type
+  } else if (raw) {
     opts.body = raw;
     opts.headers['content-type'] = raw.type;
   } else if (body !== undefined) {
@@ -102,6 +104,50 @@ function contactBlock(c, title = '联系方式') {
   return `<div class="contact"><strong>${esc(title)}</strong>${parts.join('')}</div>`;
 }
 
+// ---------- credit ----------
+
+const WARN_TEXT = '⚠️ 该用户有多次违约记录，拼车前请多确认';
+const REPORT_WINDOW_MS = 3 * 86400_000;
+
+/** Small warning icon next to a low-credit user's name; hover, focus or tap shows why. */
+function warnFlag(flag) {
+  if (!flag) return '';
+  return `<span class="warn-flag" tabindex="0" role="img" aria-label="${WARN_TEXT}" data-tip="${WARN_TEXT}">⚠️</span>`;
+}
+
+function creditDots(c) {
+  return `<span class="dots" aria-label="信誉分 ${c.credit}/${c.max}">${'●'.repeat(c.credit)}<span class="off">${'●'.repeat(c.max - c.credit)}</span></span>`;
+}
+
+function creditBadge(c) {
+  if (c.blacklisted) return '<span class="badge bad">黑名单</span>';
+  if (c.banned_until) return `<span class="badge bad">限制使用至 ${esc(fmtTime(c.banned_until))}</span>`;
+  if (c.credit <= 1) return '<span class="badge warn">信誉偏低</span>';
+  return '<span class="badge ok">正常</span>';
+}
+
+const isRestricted = () => !!state.me?.credit?.restricted;
+
+function restrictedNotice() {
+  const c = state.me.credit;
+  return c.blacklisted
+    ? '<div class="notice bad">⛔ 你的账号因多次违约已被拉入黑名单，只能浏览，不能发帖或拼车。<a href="#/credit">查看详情</a></div>'
+    : `<div class="notice bad">⛔ 你的信誉分已扣完，${esc(fmtTime(c.banned_until))} 前只能浏览，不能发帖或拼车。<a href="#/credit">查看详情</a></div>`;
+}
+
+/** Site-wide banner: restricted account, or reports waiting for an appeal. */
+function renderBanner() {
+  const el = document.getElementById('banner');
+  if (!el) return;
+  let html = '';
+  if (state.me && isRestricted()) html = restrictedNotice();
+  else if (state.me?.open_appeals) {
+    html = `<div class="notice">⚠️ 你被举报违约 ${state.me.open_appeals} 次，信誉分已扣除。举报后 2 天内可以上传截图申诉，申诉后马上恢复。<a href="#/credit">去申诉 →</a></div>`;
+  }
+  el.innerHTML = html;
+  el.hidden = !html;
+}
+
 // ---------- cities ----------
 
 const CITY_KEY = 'cb_city';
@@ -186,6 +232,7 @@ async function loadMe() {
 }
 
 function renderNav(path) {
+  renderBanner();
   const link = (href, label, match) =>
     `<a href="${href}" class="${match ? 'active' : ''}">${label}</a>`;
   if (!state.me) {
@@ -216,7 +263,8 @@ async function router() {
   renderNav(path);
   const routes = [
     [/^\/$/, () => homePage(query)],
-    [/^\/login$/, () => loginPage()],
+    [/^\/login$/, () => loginPage(query)],
+    [/^\/credit$/, () => creditPage(query)],
     [/^\/post\/([\w-]+)$/, (m) => postPage(m[1])],
     [/^\/new$/, () => formPage({ query })],
     [/^\/edit\/([\w-]+)$/, (m) => formPage({ editId: m[1] })],
@@ -254,6 +302,13 @@ function requireLogin() {
 
 // Global click handling for copy buttons and data-action buttons.
 document.addEventListener('click', async (e) => {
+  const flag = e.target.closest('.warn-flag');
+  document.querySelectorAll('.warn-flag.open').forEach((f) => { if (f !== flag) f.classList.remove('open'); });
+  if (flag) {
+    e.preventDefault(); // flags sit inside post-card links
+    flag.classList.toggle('open');
+    return;
+  }
   const copy = e.target.closest('[data-copy]');
   if (copy) {
     try { await navigator.clipboard.writeText(copy.dataset.copy); toast('已复制'); }
@@ -300,7 +355,7 @@ async function homePage(query) {
         ${p.vehicle ? `<span>🚙 ${esc(p.vehicle.model)}${p.vehicle.color ? ` · ${esc(p.vehicle.color)}` : ''}</span>` : ''}
       </div>
       ${p.notes ? `<div class="small muted" style="margin-top:6px">${esc(p.notes.slice(0, 80))}${p.notes.length > 80 ? '…' : ''}</div>` : ''}
-      <div class="owner">${avatar(p.owner.avatar, p.owner.name)}<span>${esc(p.owner.name)}</span></div>
+      <div class="owner">${avatar(p.owner.avatar, p.owner.name)}<span>${esc(p.owner.name)}</span>${warnFlag(p.owner.warning)}</div>
     </a>`).join('');
 
   app.innerHTML = `
@@ -356,8 +411,9 @@ async function homePage(query) {
   form.querySelectorAll('select.pick').forEach((s) => s.addEventListener('change', () => go(kind)));
 }
 
-function loginPage() {
+function loginPage(query) {
   if (state.me) { location.hash = '#/'; return ''; }
+  const mode = query.get('mode') === 'register' ? 'register' : 'login';
   const dev = state.config.devLogin ? `
     <div class="notice" style="margin-top:20px;text-align:left">
       <strong>本地开发登录</strong>（只在 localhost 且 DEV_LOGIN=1 时出现）
@@ -367,20 +423,50 @@ function loginPage() {
         <a class="btn sm" href="/auth/dev?name=Carol">以 Carol 登录</a>
       </div>
     </div>` : '';
-  const notConfigured = state.config.googleConfigured === false
-    ? '<p class="small muted">⚠️ 服务器还没配置 Google 登录密钥。</p>' : '';
-  return `
+  const google = state.config.googleConfigured === false ? '' : `
+    <div class="divider"><span>或者</span></div>
+    <a class="btn block google-btn" href="${loginUrl()}">
+      <svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>
+      使用 Google 登录
+    </a>`;
+  app.innerHTML = `
     <div class="card login-box">
       <img src="/icon.svg" alt="" style="width:96px;height:83px;margin:0 auto 4px;display:block">
-      <h1>登录 CarpoolBuddy</h1>
-      <p class="muted">用 Google 账号登录后，就可以发布行程、申请搭车。</p>
-      <a class="btn primary block google-btn" href="${loginUrl()}">
-        <svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>
-        使用 Google 登录
-      </a>
-      ${notConfigured}
+      <h1>${mode === 'register' ? '注册 CarpoolBuddy' : '登录 CarpoolBuddy'}</h1>
+      <div class="seg" style="margin-bottom:14px">
+        <button type="button" class="${mode === 'login' ? 'on' : ''}" onclick="location.hash='#/login'">邮箱登录</button>
+        <button type="button" class="${mode === 'register' ? 'on' : ''}" onclick="location.hash='#/login?mode=register'">注册新账号</button>
+      </div>
+      <form class="form" id="pw-form" style="text-align:left">
+        ${mode === 'register' ? '<label class="field">昵称 <span class="hint">可选，之后也能改</span><input name="display_name" maxlength="40" autocomplete="nickname"></label>' : ''}
+        <label class="field">邮箱<input name="email" type="email" required maxlength="120" autocomplete="email"></label>
+        <label class="field">密码${mode === 'register' ? ' <span class="hint">至少 8 位</span>' : ''}
+          <input name="password" type="password" required minlength="${mode === 'register' ? 8 : 1}" maxlength="128"
+            autocomplete="${mode === 'register' ? 'new-password' : 'current-password'}"></label>
+        <button class="btn primary block" type="submit">${mode === 'register' ? '注册并登录' : '登录'}</button>
+      </form>
+      ${google}
       ${dev}
     </div>`;
+  const form = document.getElementById('pw-form');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = form.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      const res = await fetch(`/auth/${mode}`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(Object.fromEntries(new FormData(form))),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || '登录失败');
+      await loadMe();
+      location.hash = (data.next || '/#/').replace(/^\//, '');
+    } catch (err) { toast(err.message, true); btn.disabled = false; }
+  });
+  return undefined;
 }
 
 async function postPage(id) {
@@ -402,7 +488,7 @@ async function postPage(id) {
         ${p.price ? `<dt>价格</dt><dd>${esc(p.price)}</dd>` : ''}
         ${p.vehicle ? `<dt>车辆</dt><dd>${esc(p.vehicle.model)}${p.vehicle.color ? ` · ${esc(p.vehicle.color)}` : ''}${p.vehicle.plate ? ` · 车牌 <strong>${esc(p.vehicle.plate)}</strong>` : ''}</dd>` : ''}
         ${p.notes ? `<dt>备注</dt><dd style="white-space:pre-wrap">${esc(p.notes)}</dd>` : ''}
-        <dt>发布人</dt><dd class="row" style="gap:8px">${avatar(p.owner.avatar, p.owner.name)} ${esc(p.owner.name)}</dd>
+        <dt>发布人</dt><dd class="row" style="gap:8px">${avatar(p.owner.avatar, p.owner.name)} ${esc(p.owner.name)}${warnFlag(p.owner.warning)}</dd>
       </dl>
     </div>`;
 
@@ -425,7 +511,7 @@ function ownerPanel(p, requests) {
   const reqHtml = requests.length ? requests.map((r) => `
     <div class="req">
       <div class="row between">
-        <div class="row" style="gap:8px">${avatar(r.user.avatar, r.user.name)}<strong>${esc(r.user.name)}</strong>
+        <div class="row" style="gap:8px">${avatar(r.user.avatar, r.user.name)}<strong>${esc(r.user.name)}</strong>${warnFlag(r.user.warning)}
           ${p.kind === 'driver' ? `<span class="muted small">${r.seats} 人</span>` : ''}</div>
         ${REQ_STATUS[r.status] || ''}
       </div>
@@ -484,6 +570,7 @@ function visitorPanel(p, data, past) {
   if (p.kind === 'driver' && p.seats_left === 0) {
     return '<div class="card muted">已经满座了。</div>';
   }
+  if (isRestricted()) return `<div class="card">${restrictedNotice()}</div>`;
   if (!profileComplete()) {
     return `<div class="card"><div class="notice">先在 <a href="#/me">我的资料</a> 里填写电话或微信号，再来${actionWord}。</div></div>`;
   }
@@ -560,6 +647,7 @@ async function formPage({ editId, query }) {
     const d = await api(`/posts/${query.get('from')}`);
     base = d.post; mode = 'repost';
   }
+  if (isRestricted()) return `<h1>发布行程</h1>${restrictedNotice()}`;
   const hasVehicle = !!state.vehicle;
   let kind = base?.kind || query?.get('kind') || (hasVehicle ? 'driver' : 'rider');
   if (kind === 'driver' && !hasVehicle && mode !== 'edit') kind = 'rider';
@@ -696,9 +784,13 @@ async function profilePage(query) {
     <div class="stack">
       <div class="card row">
         ${avatar(me.avatar_url, me.display_name, 'lg')}
-        <div class="grow"><strong>${esc(me.display_name)}</strong><div class="muted small">${esc(me.email)}（Google 账号）</div></div>
+        <div class="grow"><strong>${esc(me.display_name)}</strong><div class="muted small">${esc(me.email)}（${me.login === 'password' ? '邮箱密码登录' : 'Google 账号'}）</div></div>
         <button class="btn sm" id="logout">退出登录</button>
       </div>
+      <a class="card row credit-link" href="#/credit">
+        <div class="grow"><strong>信誉分</strong> ${creditDots(me.credit)} <span class="small muted">${me.credit.credit}/${me.credit.max}</span> ${creditBadge(me.credit)}</div>
+        <span class="small">举报 / 申诉 →</span>
+      </a>
 
       <form class="card form" id="profile-form">
         <h2 style="margin:0">基本信息</h2>
@@ -859,7 +951,8 @@ function untilText(iso) {
 }
 
 /** One person on a trip, with their contact (only ever returned for confirmed companions). */
-function companionRow(c) {
+function companionRow(c, t) {
+  const canReport = c.request_id && t && Date.parse(t.post.depart_at) + REPORT_WINDOW_MS > Date.now();
   const roleText = c.role === 'driver' ? '车主' : `乘客${c.seats ? ` · ${c.seats} 人` : ''}`;
   const car = c.vehicle
     ? `<div class="small muted">🚙 ${esc(c.vehicle.model)}${c.vehicle.color ? ` · ${esc(c.vehicle.color)}` : ''}${c.vehicle.plate ? ` · 车牌 <strong>${esc(c.vehicle.plate)}</strong>` : ''}</div>` : '';
@@ -873,9 +966,10 @@ function companionRow(c) {
       <div class="row" style="gap:10px;align-items:flex-start">
         ${avatar(c.avatar, c.name)}
         <div class="grow">
-          <div><strong>${esc(c.name)}</strong> <span class="small muted">${roleText}</span></div>
+          <div><strong>${esc(c.name)}</strong>${warnFlag(c.warning)} <span class="small muted">${roleText}</span></div>
           ${car}
           <div class="actions" style="margin-top:6px">${links || '<span class="small muted">对方没填联系方式</span>'}</div>
+          ${canReport ? `<div class="small" style="margin-top:6px"><a class="muted" href="#/credit?report=${c.request_id}">对方临时违约？举报</a></div>` : ''}
           ${ct.qr_url ? `<details class="small" style="margin-top:6px"><summary>微信二维码</summary><img class="qr-preview" src="${esc(ct.qr_url)}" alt="微信二维码" loading="lazy"></details>` : ''}
         </div>
       </div>
@@ -897,9 +991,9 @@ function tripCard(t) {
   if (t.role === 'driver' && t.is_owner) {
     const taken = p.accepted_seats;
     people = `<div class="small muted">乘客：已确认 ${taken} / ${p.seats} 座${p.pending_count ? ` · <a href="#/post/${p.id}">${p.pending_count} 条申请待处理</a>` : ''}</div>`
-      + (t.companions.length ? t.companions.map(companionRow).join('') : '<div class="muted small" style="margin-top:6px">还没有确认的乘客。</div>');
+      + (t.companions.length ? t.companions.map((c) => companionRow(c, t)).join('') : '<div class="muted small" style="margin-top:6px">还没有确认的乘客。</div>');
   } else {
-    people = t.companions.map(companionRow).join('')
+    people = t.companions.map((c) => companionRow(c, t)).join('')
       + (t.other_passengers ? `<div class="small muted" style="margin-top:6px">同车还有 ${t.other_passengers} 位乘客</div>` : '');
   }
 
@@ -940,6 +1034,155 @@ async function tripsPage(query) {
     <div class="stack">${list.length ? list.map(tripCard).join('') : empty}</div>`;
 }
 
+// ---------- credit page ----------
+
+const EVIDENCE_ACCEPT = 'image/png,image/jpeg,image/webp,image/gif';
+const MAX_SHOTS = 4;
+
+function evidenceThumbs(urls) {
+  if (!urls?.length) return '';
+  return `<div class="evidence-row">${urls.map((u) => `<a href="${esc(u)}" target="_blank" rel="noopener"><img class="evidence" src="${esc(u)}" alt="证据截图" loading="lazy"></a>`).join('')}</div>`;
+}
+
+function tripLine(t) {
+  if (!t) return '';
+  const dest = t.resort ? destText(t) : t.destination;
+  return `${esc(t.origin)}<span class="arrow">→</span>${esc(dest)} <span class="muted small">· ${esc(fmtTime(t.depart_at))}</span>`;
+}
+
+function timeLeft(iso) {
+  const ms = Date.parse(iso) - Date.now();
+  if (ms <= 0) return '';
+  const h = Math.floor(ms / 3600_000);
+  return h >= 1 ? `还剩 ${h} 小时` : `还剩 ${Math.max(1, Math.floor(ms / 60_000))} 分钟`;
+}
+
+/** Screenshot picker + reason; used for both reports and appeals. */
+function evidenceForm({ id, reasonLabel, placeholder, submit, hidden = {} }) {
+  return `
+    <form class="form evidence-form" id="${id}">
+      ${Object.entries(hidden).map(([k, v]) => `<input type="hidden" name="${k}" value="${esc(v)}">`).join('')}
+      <label class="field">${reasonLabel}<textarea name="reason" required maxlength="500" placeholder="${esc(placeholder)}"></textarea></label>
+      <label class="field">证据截图 <span class="hint">必填，1–${MAX_SHOTS} 张，比如短信、微信聊天记录、通话记录截图，每张不超过 5MB</span>
+        <input name="evidence" type="file" accept="${EVIDENCE_ACCEPT}" multiple required></label>
+      <div><button class="btn primary" type="submit">${submit}</button></div>
+    </form>`;
+}
+
+function bindEvidenceForm(form, { path, confirmText, done }) {
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(form);
+    const files = fd.getAll('evidence').filter((f) => f.size > 0);
+    if (!files.length) { toast('请至少上传一张截图', true); return; }
+    if (files.length > MAX_SHOTS) { toast(`最多上传 ${MAX_SHOTS} 张截图`, true); return; }
+    if (files.some((f) => f.size > 5 * 1024 * 1024)) { toast('每张截图不能超过 5MB', true); return; }
+    if (confirmText && !confirm(confirmText)) return;
+    const btn = form.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      await api(path(fd), { method: 'POST', form: fd });
+      toast(done);
+      await loadMe();
+      router();
+    } catch (err) { toast(err.message, true); btn.disabled = false; }
+  });
+}
+
+async function creditPage(query) {
+  requireLogin();
+  const [d] = await Promise.all([api('/credit'), loadMe()]);
+  renderBanner();
+  const c = d.credit;
+  const preselect = query.get('report');
+
+  let status;
+  if (c.blacklisted) status = '你的账号因多次违约已被拉入黑名单，只能浏览，不能发帖或拼车。';
+  else if (c.banned_until) status = `信誉分已扣完，${esc(fmtTime(c.banned_until))} 前只能浏览，不能发帖或拼车。到时会恢复 1 分。`;
+  else if (c.credit < c.max) status = `下一次恢复 1 分：${esc(fmtTime(c.next_recover_at))}`;
+  else status = '信誉良好 👍';
+
+  const scoreCard = `
+    <div class="card">
+      <div class="row between">
+        <div><div class="muted small">我的信誉分</div><div class="credit-big">${creditDots(c)} <span>${c.credit} / ${c.max}</span></div></div>
+        ${creditBadge(c)}
+      </div>
+      <p style="margin:10px 0 0">${status}</p>
+      ${c.ban_count ? `<p class="small muted" style="margin:4px 0 0">已被限制使用 ${c.ban_count} 次。</p>` : ''}
+      <details class="small" style="margin-top:10px">
+        <summary>信誉分规则</summary>
+        <ul class="rules">
+          <li>每人 3 分。确认拼车后对方临时违约（放鸽子、临时取消），你可以在出发后 3 天内举报，必须附上截图证据。</li>
+          <li>举报成立就扣被举报人 1 分。被举报人可以在 2 天内上传截图申诉，申诉后分数马上恢复。</li>
+          <li>信誉分扣完后，账号只能浏览，不能发帖或拼车，发的帖子也会暂时隐藏。</li>
+          <li>扣分后每 ${c.interval_days} 天恢复 1 分。第一次限制使用 14 天，之后每多一次，限制时间和恢复间隔都多一周。</li>
+          <li>被限制使用超过 3 次，会被拉入黑名单。</li>
+          <li>信誉分 1 分及以下的用户，名字旁边会显示 ⚠️ 提醒其他人。</li>
+        </ul>
+      </details>
+    </div>`;
+
+  const against = d.against.map((r) => `
+    <div class="card">
+      <div class="row between"><strong>${esc(r.reporter.name || '已注销用户')} 举报你违约</strong>
+        ${r.status === 'appealed' ? '<span class="badge ok">已申诉，分数已恢复</span>' : r.can_appeal ? `<span class="badge bad">待申诉 · ${timeLeft(r.appeal_deadline)}</span>` : '<span class="badge gray">申诉期已过</span>'}</div>
+      <div style="margin-top:6px">${tripLine(r.trip)}</div>
+      <div class="small muted" style="margin-top:4px">${esc(fmtTime(r.created_at))}</div>
+      <div style="margin-top:8px;white-space:pre-wrap">“${esc(r.reason)}”</div>
+      ${evidenceThumbs(r.evidence)}
+      ${r.status === 'appealed' ? `<div class="appeal"><strong class="small">你的申诉</strong><div style="white-space:pre-wrap">${esc(r.appeal_reason)}</div>${evidenceThumbs(r.appeal_evidence)}</div>` : ''}
+      ${r.can_appeal ? `<details class="appeal-box" ${d.against.filter((x) => x.can_appeal).length === 1 ? 'open' : ''}><summary class="btn sm">我要申诉</summary>
+        ${evidenceForm({ id: `appeal-${r.id}`, reasonLabel: '申诉理由', placeholder: '比如：是对方先取消的 / 我准时到了，对方没出现', submit: '提交申诉', hidden: { report_id: r.id } })}
+      </details>` : ''}
+    </div>`).join('');
+
+  const reportable = d.reportable.map((x) => `
+    <div class="card" id="rp-${x.request_id}">
+      <div class="row between">
+        <div class="row" style="gap:8px">${avatar(x.other.avatar, x.other.name)}<span><strong>${esc(x.other.name)}</strong> <span class="small muted">${x.other.role === 'driver' ? '车主' : '乘客'}</span></span></div>
+        ${REQ_STATUS[x.status] || ''}
+      </div>
+      <div style="margin-top:6px">${tripLine(x.post)}</div>
+      <details class="report-box" ${preselect === x.request_id ? 'open' : ''}><summary class="btn sm danger">举报违约</summary>
+        ${evidenceForm({ id: `report-${x.request_id}`, reasonLabel: '发生了什么', placeholder: '比如：出发前 1 小时说不去了 / 到了约定时间没出现，电话微信都联系不上', submit: '提交举报', hidden: { request_id: x.request_id } })}
+      </details>
+    </div>`).join('');
+
+  const filed = d.filed.map((r) => `
+    <div class="card">
+      <div class="row between"><span>举报 <strong>${esc(r.reported.name || '已注销用户')}</strong></span>
+        ${r.status === 'appealed' ? '<span class="badge gray">对方已申诉</span>' : '<span class="badge ok">已扣分</span>'}</div>
+      <div style="margin-top:6px">${tripLine(r.trip)}</div>
+      <div style="margin-top:6px;white-space:pre-wrap" class="small">“${esc(r.reason)}”</div>
+      ${r.status === 'appealed' ? `<div class="appeal"><strong class="small">对方的申诉</strong><div style="white-space:pre-wrap" class="small">${esc(r.appeal_reason)}</div>${evidenceThumbs(r.appeal_evidence)}</div>` : ''}
+    </div>`).join('');
+
+  app.innerHTML = `
+    <h1>信誉分</h1>
+    <div class="stack">
+      ${scoreCard}
+      ${against ? `<h2 style="margin-top:22px">别人对我的举报</h2>${against}` : ''}
+      <h2 style="margin-top:22px">举报违约</h2>
+      <p class="small muted" style="margin:-6px 0 0">只能举报和你确认过拼车的人，出发后 3 天内有效。举报会立刻扣对方 1 分，请如实填写并附上截图。</p>
+      ${reportable || '<div class="card empty">目前没有可以举报的拼车。</div>'}
+      ${filed ? `<h2 style="margin-top:22px">我提交的举报</h2>${filed}` : ''}
+    </div>`;
+
+  app.querySelectorAll('form[id^="report-"]').forEach((f) => bindEvidenceForm(f, {
+    path: () => '/reports',
+    confirmText: '举报会立刻扣对方 1 分，对方可以申诉。确定提交吗？',
+    done: '已举报',
+  }));
+  app.querySelectorAll('form[id^="appeal-"]').forEach((f) => bindEvidenceForm(f, {
+    path: (fd) => `/reports/${fd.get('report_id')}/appeal`,
+    done: '申诉成功，信誉分已恢复',
+  }));
+  // After the router's scroll-to-top.
+  if (preselect) setTimeout(() => document.getElementById(`rp-${preselect}`)?.scrollIntoView({ block: 'center' }), 0);
+  return undefined;
+}
+
 // ---------- admin ----------
 
 function requireAdmin() {
@@ -962,20 +1205,23 @@ const POST_STATUS = {
   past: '<span class="badge gray">已过期</span>',
   closed: '<span class="badge gray">已关闭</span>',
 };
-const devTag = (isDevUser) => (isDevUser ? ' <span class="badge warn">测试账号</span>' : '');
+const devTag = (isDevUser, isPassword) => (isDevUser ? ' <span class="badge warn">测试账号</span>' : '')
+  + (isPassword ? ' <span class="badge gray">密码</span>' : '');
 
 function adminTabs(tab) {
   const t = (k, label) => `<button type="button" class="${tab === k ? 'on' : ''}" onclick="location.hash='#/admin?tab=${k}'">${label}</button>`;
-  return `<div class="seg" style="margin-bottom:14px">${t('overview', '总览')}${t('users', '用户')}${t('posts', '帖子')}${t('logs', '操作日志')}</div>`;
+  return `<div class="seg" style="margin-bottom:14px">${t('overview', '总览')}${t('users', '用户')}${t('posts', '帖子')}${t('reports', '举报')}${t('blacklist', '信誉/黑名单')}${t('logs', '日志')}</div>`;
 }
 
 async function adminPage(query) {
   requireAdmin();
-  const tab = ['overview', 'users', 'posts', 'logs'].includes(query.get('tab')) ? query.get('tab') : 'overview';
+  const tab = ['overview', 'users', 'posts', 'reports', 'blacklist', 'logs'].includes(query.get('tab')) ? query.get('tab') : 'overview';
   const head = `<h1>管理后台</h1>${adminTabs(tab)}`;
   if (tab === 'overview') return head + await adminOverview();
   if (tab === 'users') { await adminUsers(head, query); return undefined; }
   if (tab === 'posts') { await adminPosts(head, query); return undefined; }
+  if (tab === 'reports') { await adminReports(head, query); return undefined; }
+  if (tab === 'blacklist') { await adminBlacklist(head); return undefined; }
   return head + await adminLogs();
 }
 
@@ -1009,6 +1255,8 @@ async function adminOverview() {
       ${stat('车主 / 乘客帖', `${s.posts.driver} / ${s.posts.rider}`)}
       ${stat('申请', Object.values(r).reduce((a, b) => a + b, 0), `等待 ${r.pending || 0} · 确认 ${r.accepted || 0} · 婉拒 ${r.declined || 0} · 取消 ${r.cancelled || 0}`)}
       ${stat('有车用户', s.vehicles, `登录中的用户 ${s.active_users}`)}
+      ${stat('违约举报', s.reports.total, `待申诉 ${s.reports.active} · 已申诉 ${s.reports.appealed}`)}
+      ${stat('限制使用中', s.restricted.banned, `黑名单 ${s.restricted.blacklisted}`)}
     </div>
     <div class="stack" style="margin-top:12px">
       ${barChart('每天新增用户', s.daily_users)}
@@ -1056,9 +1304,10 @@ async function adminUsers(head, query) {
   const rows = users.map((u) => `
     <tr>
       <td><input type="checkbox" data-sel="${u.id}" ${u.is_self ? 'disabled title="不能删除自己"' : ''}></td>
-      <td><a href="#/admin/user/${u.id}" class="row" style="gap:8px;flex-wrap:nowrap">${avatar(u.avatar, u.name)}<span>${esc(u.name)}${devTag(u.is_dev)}${u.is_self ? ' <span class="badge ok">我</span>' : ''}<br><span class="small muted">${esc(u.email)}</span></span></a></td>
+      <td><a href="#/admin/user/${u.id}" class="row" style="gap:8px;flex-wrap:nowrap">${avatar(u.avatar, u.name)}<span>${esc(u.name)}${devTag(u.is_dev, u.is_password)}${warnFlag(u.credit.warning)}${u.is_self ? ' <span class="badge ok">我</span>' : ''}<br><span class="small muted">${esc(u.email)}</span></span></a></td>
       <td>${esc(cityName(u.city) || '—')}</td>
       <td>${u.has_vehicle ? '🚗' : ''}</td>
+      <td class="nowrap">${u.credit.blacklisted ? '<span class="badge bad">黑名单</span>' : `${u.credit.credit}/3${u.credit.restricted ? ' <span class="badge bad">限制</span>' : ''}`}</td>
       <td>${u.post_count}</td>
       <td>${u.request_count}</td>
       <td class="small muted">${fmtDate(u.created_at)}</td>
@@ -1070,8 +1319,8 @@ async function adminUsers(head, query) {
     <div class="card" id="user-table">
       <div class="bulkbar hidden"><span class="bulk-count"></span><button class="btn sm danger bulk-delete" type="button">删除所选用户</button></div>
       <div class="table-wrap"><table class="tbl">
-        <thead><tr><th><input type="checkbox" data-all></th><th>用户</th><th>城市</th><th>车</th><th>帖子</th><th>申请</th><th>注册</th></tr></thead>
-        <tbody>${rows || '<tr><td colspan="7" class="muted">没有用户</td></tr>'}</tbody>
+        <thead><tr><th><input type="checkbox" data-all></th><th>用户</th><th>城市</th><th>车</th><th>信誉</th><th>帖子</th><th>申请</th><th>注册</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="8" class="muted">没有用户</td></tr>'}</tbody>
       </table></div>
       <div class="small muted" style="margin-top:8px">共 ${users.length} 人（最多显示 300）</div>
     </div>`;
@@ -1142,7 +1391,10 @@ async function adminPosts(head, query) {
   });
 }
 
-const LOG_ACTIONS = { delete_user: '删除用户', delete_post: '删除帖子', force_logout: '强制下线' };
+const LOG_ACTIONS = {
+  delete_user: '删除用户', delete_post: '删除帖子', force_logout: '强制下线',
+  delete_report: '删除举报', reset_credit: '重置信誉 / 解除黑名单', blacklist_user: '拉入黑名单',
+};
 
 async function adminLogs() {
   const { logs } = await api('/admin/logs');
@@ -1151,6 +1403,8 @@ async function adminLogs() {
     const s = l.summary || {};
     const detail = l.action === 'delete_post'
       ? `${esc(s.route)} · ${esc(s.owner_email)} · ${s.requests} 条申请`
+      : l.action === 'delete_report'
+      ? `${esc(s.reporter)} 举报 ${esc(s.reported)} · ${s.restored ? '已恢复被举报人 1 分' : '未改动分数'}`
       : `${esc(s.name)}（${esc(s.email)}）${l.action === 'delete_user' ? ` · ${s.posts} 条帖子 · ${s.requests} 条申请` : ''}`;
     return `<div class="card"><div class="row between"><strong>${LOG_ACTIONS[l.action] || esc(l.action)}</strong><span class="small muted">${esc(fmtTime(l.created_at))}</span></div>
       <div class="small" style="margin-top:4px">${detail}</div>
@@ -1177,7 +1431,7 @@ async function adminUserPage(id) {
       <div class="card row" style="align-items:flex-start">
         ${avatar(u.avatar, u.name, 'lg')}
         <div class="grow">
-          <h1 style="margin:0">${esc(u.name)}${devTag(u.is_dev)}</h1>
+          <h1 style="margin:0">${esc(u.name)}${devTag(u.is_dev, u.is_password)}${warnFlag(u.credit.warning)}</h1>
           <div class="muted small">${esc(u.email)} · 注册于 ${fmtDate(u.created_at)} · 登录中的设备 ${u.active_sessions}</div>
         </div>
         <div class="actions">
@@ -1191,6 +1445,11 @@ async function adminUserPage(id) {
           <dt>电话</dt><dd>${esc(u.phone || '—')}</dd>
           <dt>微信</dt><dd>${esc(u.wechat_id || '—')}${u.has_qr ? ' · 已上传二维码' : ''}</dd>
           <dt>简介</dt><dd>${esc(u.bio || '—')}</dd>
+          <dt>信誉分</dt><dd>${creditDots(u.credit)} ${u.credit.credit}/3 ${creditBadge(u.credit)}${u.credit.ban_count ? ` · 已限制 ${u.credit.ban_count} 次` : ''}
+            <div class="actions" style="margin-top:6px">
+              ${u.credit.credit < 3 || u.credit.ban_count || u.credit.blacklisted ? '<button class="btn sm" data-credit="reset">重置信誉（解除限制/黑名单）</button>' : ''}
+              ${u.credit.blacklisted || u.is_self ? '' : '<button class="btn sm danger" data-credit="blacklist">拉入黑名单</button>'}
+            </div></dd>
           <dt>车辆</dt><dd>${v ? `${esc(v.make_model)}${v.color ? ` · ${esc(v.color)}` : ''} · ${v.seats} 座 · ${esc(v.plate)}` : '—'}</dd>
         </dl>
       </div>
@@ -1202,7 +1461,11 @@ async function adminUserPage(id) {
           <tbody>${postRows}</tbody></table></div>` : '<div class="muted">没有帖子</div>'}
       </div>
       <div class="card stack"><h2 style="margin:0">提交的申请（${d.requests.length}）</h2>${reqRows || '<div class="muted">没有申请</div>'}</div>
+      <div class="card"><h2>相关举报（${d.reports.length}）</h2>
+        ${d.reports.length ? `<div class="stack" id="user-reports">${d.reports.map((r) => adminReportCard(r, { selectable: false })).join('')}</div>` : '<div class="muted">没有举报</div>'}</div>
     </div>`;
+  bindCreditButtons(u);
+  bindReportDeletes();
 
   if (d.posts.length) {
     const byId = Object.fromEntries(d.posts.map((p) => [p.id, p]));
@@ -1228,6 +1491,108 @@ async function adminUserPage(id) {
       location.hash = '#/admin?tab=users';
     } catch (err) { toast(err.message, true); }
   });
+}
+
+// ---------- admin: reports & credit ----------
+
+const EFFECT_TEXT = { none: '未扣分（已是 0 分）', deduct: '扣 1 分', ban: '扣 1 分并限制使用', blacklist: '扣 1 分并拉黑' };
+
+function adminReportCard(r, { selectable = true } = {}) {
+  return `
+    <div class="card report-card">
+      <div class="row between">
+        <span class="row" style="gap:8px">${selectable ? `<input type="checkbox" data-sel="${r.id}" style="width:auto">` : ''}
+          <span><a href="#/admin/user/${r.reporter.id}">${esc(r.reporter.name || '?')}</a> 举报 <a href="#/admin/user/${r.reported.id}">${esc(r.reported.name || '?')}</a></span></span>
+        ${r.status === 'appealed' ? '<span class="badge ok">已申诉</span>' : Date.parse(r.appeal_deadline) > Date.now() ? '<span class="badge warn">申诉期内</span>' : '<span class="badge bad">已生效</span>'}
+      </div>
+      <div class="small muted" style="margin-top:4px">${esc(r.reporter.email || '')} → ${esc(r.reported.email || '')} · ${esc(fmtTime(r.created_at))} · ${EFFECT_TEXT[r.effect] || esc(r.effect)}</div>
+      <div style="margin-top:6px">${tripLine(r.trip)}</div>
+      <div style="margin-top:6px;white-space:pre-wrap">“${esc(r.reason)}”</div>
+      ${evidenceThumbs(r.evidence)}
+      ${r.status === 'appealed' ? `<div class="appeal"><strong class="small">申诉（${esc(fmtTime(r.appealed_at))}）</strong><div style="white-space:pre-wrap">${esc(r.appeal_reason)}</div>${evidenceThumbs(r.appeal_evidence)}</div>` : ''}
+      ${selectable ? '' : `<div class="actions" style="margin-top:8px"><button class="btn sm danger" data-del-report="${r.id}" data-active="${r.status === 'active' ? 1 : 0}">删除这条举报</button></div>`}
+    </div>`;
+}
+
+const reportDeleteText = (n, active) => `将删除 ${n} 条举报和证据截图${active ? `，其中 ${active} 条还没申诉，删除后会给被举报人恢复 1 分` : ''}。`;
+
+function bindReportDeletes() {
+  app.querySelectorAll('[data-del-report]').forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm(`${reportDeleteText(1, Number(b.dataset.active))}\n\n这是永久删除，无法撤销。确定吗？`)) return;
+    try {
+      const r = await api('/admin/reports/delete', { method: 'POST', body: { ids: [b.dataset.delReport] } });
+      toast(r.restored ? '已删除，并恢复了 1 分' : '已删除');
+      router();
+    } catch (err) { toast(err.message, true); }
+  }));
+}
+
+function bindCreditButtons(u) {
+  app.querySelectorAll('[data-credit]').forEach((b) => b.addEventListener('click', async () => {
+    const action = b.dataset.credit;
+    const text = action === 'reset'
+      ? `把 ${u.name} 的信誉分重置为 3 分，并清除限制次数和黑名单？`
+      : `把 ${u.name} 拉入黑名单？之后 TA 只能浏览，不能发帖或拼车，直到你重置信誉。`;
+    if (!confirm(text)) return;
+    try {
+      await api(`/admin/users/${u.id}/credit`, { method: 'POST', body: { action } });
+      toast(action === 'reset' ? '已重置' : '已拉黑');
+      router();
+    } catch (err) { toast(err.message, true); }
+  }));
+}
+
+async function adminReports(head, query) {
+  const status = query.get('status') || '';
+  const { reports } = await api(`/admin/reports${status ? `?status=${status}` : ''}`);
+  const opt = (v, l) => `<option value="${v}" ${v === status ? 'selected' : ''}>${l}</option>`;
+  app.innerHTML = `${head}
+    <div class="pickers" style="margin-bottom:12px">
+      <select class="pick" id="report-status">${opt('', '全部举报')}${opt('active', '未申诉')}${opt('appealed', '已申诉')}</select>
+      <span class="small muted">共 ${reports.length} 条（最多显示 300）</span>
+    </div>
+    <div id="report-list">
+      <div class="bulkbar hidden"><span class="bulk-count"></span><button class="btn sm danger bulk-delete" type="button">删除所选举报</button></div>
+      ${reports.length ? `<label class="check small" style="margin-bottom:8px"><input type="checkbox" data-all> 全选</label>
+        <div class="stack">${reports.map((r) => adminReportCard(r)).join('')}</div>` : '<div class="card empty">没有举报。</div>'}
+    </div>`;
+  document.getElementById('report-status').addEventListener('change', (e) => {
+    location.hash = `#/admin?tab=reports${e.target.value ? `&status=${e.target.value}` : ''}`;
+  });
+  const byId = Object.fromEntries(reports.map((r) => [r.id, r]));
+  bindBulk(document.getElementById('report-list'), {
+    noun: '举报',
+    describe: (ids) => reportDeleteText(ids.length, ids.filter((id) => byId[id].status === 'active').length),
+    onDelete: async (ids) => {
+      const r = await api('/admin/reports/delete', { method: 'POST', body: { ids } });
+      return `已删除 ${r.deleted} 条举报${r.restored ? `，恢复了 ${r.restored} 人次的分数` : ''}`;
+    },
+  });
+}
+
+async function adminBlacklist(head) {
+  const { users } = await api('/admin/blacklist');
+  const rows = users.map((u) => `
+    <tr>
+      <td><a href="#/admin/user/${u.id}" class="row" style="gap:8px;flex-wrap:nowrap">${avatar(u.avatar, u.name)}<span>${esc(u.name)}${devTag(u.is_dev, u.is_password)}<br><span class="small muted">${esc(u.email)}</span></span></a></td>
+      <td class="nowrap">${creditDots(u.credit)} ${u.credit.credit}/3</td>
+      <td>${creditBadge(u.credit)}</td>
+      <td>${u.credit.ban_count}</td>
+      <td>${u.report_count}</td>
+      <td class="nowrap small muted">${u.credit.next_recover_at && !u.credit.blacklisted ? esc(fmtTime(u.credit.next_recover_at)) : '—'}</td>
+      <td><button class="btn sm" data-reset="${u.id}" data-name="${esc(u.name)}">重置</button></td>
+    </tr>`).join('');
+  app.innerHTML = `${head}
+    <p class="small muted" style="margin-top:0">信誉分不满、被限制使用过或在黑名单里的用户。「重置」会恢复 3 分，并清除限制次数和黑名单。要拉黑某人，到用户详情页操作。</p>
+    <div class="card"><div class="table-wrap"><table class="tbl">
+      <thead><tr><th>用户</th><th>信誉分</th><th>状态</th><th>限制次数</th><th>被举报</th><th>下次恢复</th><th></th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="7" class="muted">没有信誉异常的用户 🎉</td></tr>'}</tbody>
+    </table></div></div>`;
+  app.querySelectorAll('[data-reset]').forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm(`把 ${b.dataset.name} 的信誉分重置为 3 分，并清除限制次数和黑名单？`)) return;
+    try { await api(`/admin/users/${b.dataset.reset}/credit`, { method: 'POST', body: { action: 'reset' } }); toast('已重置'); router(); }
+    catch (err) { toast(err.message, true); }
+  }));
 }
 
 // ---------- boot ----------

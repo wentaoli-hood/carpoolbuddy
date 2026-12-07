@@ -4,6 +4,7 @@
 import { HttpError, json, readJson, nowIso, newId } from './util.js';
 import { devLoginEnabled } from './auth.js';
 import { findResort } from './catalog.js';
+import { creditState, restoreCredit, resetCreditStmt, blacklistStmt } from './credit.js';
 
 const MAX_BULK = 100;
 // D1 allows at most 100 bound parameters per statement.
@@ -14,6 +15,8 @@ export function isAdmin(env, url, user) {
   const admins = (env.ADMIN_EMAILS || '')
     .split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
   if (!admins.includes(String(user.email || '').toLowerCase())) return false;
+  // Password accounts never are: their email address is not verified.
+  if (String(user.google_sub).startsWith('pw:')) return false;
   // Dev-login accounts can only be admins in local development.
   if (String(user.google_sub).startsWith('dev:') && !devLoginEnabled(env, url)) return false;
   return true;
@@ -47,6 +50,10 @@ export async function handleAdmin(request, env, url, user) {
   if ((p = route('GET', 'posts'))) return listPosts(ctx);
   if ((p = route('POST', 'posts/delete'))) return deletePosts(ctx);
   if ((p = route('GET', 'logs'))) return listLogs(ctx);
+  if ((p = route('GET', 'reports'))) return listReports(ctx);
+  if ((p = route('POST', 'reports/delete'))) return deleteReports(ctx);
+  if ((p = route('GET', 'blacklist'))) return listRestricted(ctx);
+  if ((p = route('POST', 'users/:id/credit'))) return setCredit(ctx, p.id);
 
   throw new HttpError(404, '接口不存在');
 }
@@ -78,6 +85,8 @@ function logStmt(env, admin, action, targetType, targetId, summary) {
 }
 
 const isDev = (u) => String(u.google_sub || '').startsWith('dev:');
+const isPw = (u) => String(u.google_sub || '').startsWith('pw:');
+const creditOf = (u) => { const { anchor, ...c } = creditState(u); return c; };
 
 function postStatus(p) {
   if (p.status === 'closed') return 'closed';
@@ -117,8 +126,11 @@ async function stats({ env }) {
        WHERE created_at >= ? GROUP BY day ORDER BY day`, d30),
     q('SELECT COUNT(*) AS n FROM vehicles'),
     q('SELECT COUNT(DISTINCT user_id) AS n FROM sessions WHERE expires_at > ?', now),
+    q(`SELECT COUNT(*) AS total, SUM(status = 'active') AS active, SUM(status = 'appealed') AS appealed FROM reports`),
+    q(`SELECT SUM(blacklisted_at IS NOT NULL) AS blacklisted, SUM(blacklisted_at IS NULL AND banned_until > ?) AS banned
+       FROM users`, now),
   ]);
-  const [users, posts, reqs, byCity, byResort, dailyUsers, dailyPosts, vehicles, sessions] =
+  const [users, posts, reqs, byCity, byResort, dailyUsers, dailyPosts, vehicles, sessions, reports, restricted] =
     res.map((r) => r.results);
 
   // R2: count and size of uploaded QR codes.
@@ -141,6 +153,8 @@ async function stats({ env }) {
     daily_posts: dailyPosts,
     vehicles: vehicles[0].n,
     active_users: sessions[0].n,
+    reports: { total: reports[0].total || 0, active: reports[0].active || 0, appealed: reports[0].appealed || 0 },
+    restricted: { blacklisted: restricted[0].blacklisted || 0, banned: restricted[0].banned || 0 },
     storage: {
       db_bytes: res[0].meta?.size_after ?? null,
       qr_count: qrCount,
@@ -156,6 +170,7 @@ async function listUsers({ env, url, admin }) {
   const like = `%${q.replace(/[\\%_]/g, '\\$&')}%`;
   const { results } = await env.DB.prepare(
     `SELECT u.id, u.email, u.display_name, u.avatar_url, u.city, u.phone, u.wechat_id, u.google_sub, u.created_at,
+            u.credit, u.credit_at, u.ban_count, u.banned_until, u.blacklisted_at,
             (SELECT COUNT(*) FROM posts p WHERE p.user_id = u.id) AS post_count,
             (SELECT COUNT(*) FROM requests r WHERE r.user_id = u.id) AS request_count,
             EXISTS (SELECT 1 FROM vehicles v WHERE v.user_id = u.id) AS has_vehicle
@@ -168,7 +183,7 @@ async function listUsers({ env, url, admin }) {
       id: u.id, email: u.email, name: u.display_name, avatar: u.avatar_url, city: u.city,
       phone: u.phone, wechat_id: u.wechat_id, created_at: u.created_at,
       post_count: u.post_count, request_count: u.request_count, has_vehicle: !!u.has_vehicle,
-      is_dev: isDev(u), is_self: u.id === admin.id,
+      is_dev: isDev(u), is_password: isPw(u), is_self: u.id === admin.id, credit: creditOf(u),
     })),
   });
 }
@@ -176,7 +191,7 @@ async function listUsers({ env, url, admin }) {
 async function getUser({ env, admin }, id) {
   const u = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(id).first();
   if (!u) throw new HttpError(404, '用户不存在');
-  const [vehicle, posts, requests, sessions] = await env.DB.batch([
+  const [vehicle, posts, requests, sessions, reports] = await env.DB.batch([
     env.DB.prepare('SELECT * FROM vehicles WHERE user_id = ?').bind(id),
     env.DB.prepare(
       `SELECT p.*, (SELECT COUNT(*) FROM requests r WHERE r.post_id = p.id) AS request_count
@@ -189,6 +204,7 @@ async function getUser({ env, admin }, id) {
        WHERE r.user_id = ? ORDER BY r.created_at DESC`,
     ).bind(id),
     env.DB.prepare('SELECT COUNT(*) AS n FROM sessions WHERE user_id = ? AND expires_at > ?').bind(id, nowIso()),
+    env.DB.prepare(`${REPORT_SELECT} WHERE x.reported_id = ?1 OR x.reporter_id = ?1 ORDER BY x.created_at DESC`).bind(id),
   ]);
   const v = vehicle.results[0];
   return json({
@@ -196,8 +212,9 @@ async function getUser({ env, admin }, id) {
       id: u.id, email: u.email, name: u.display_name, google_name: u.google_name, avatar: u.avatar_url,
       city: u.city, phone: u.phone, wechat_id: u.wechat_id, bio: u.bio, has_qr: !!u.wechat_qr_key,
       created_at: u.created_at, updated_at: u.updated_at, is_dev: isDev(u), is_self: u.id === admin.id,
-      active_sessions: sessions.results[0].n,
+      active_sessions: sessions.results[0].n, is_password: isPw(u), credit: creditOf(u),
     },
+    reports: reports.results.map(shapeAdminReport),
     vehicle: v ? { make_model: v.make_model, color: v.color, seats: v.seats, plate: v.plate } : null,
     posts: posts.results.map((p) => ({
       id: p.id, kind: p.kind, city: p.city, origin: p.origin, destination: destLabel(p),
@@ -224,8 +241,21 @@ async function deleteUsers({ env, request, admin }) {
               (SELECT COUNT(*) FROM requests WHERE user_id = ?1
                  OR post_id IN (SELECT id FROM posts WHERE user_id = ?1)) AS requests`,
     ).bind(id).first();
+    // Reports this user filed against others are void: give those points back.
+    const { results: userReports } = await env.DB.prepare(
+      'SELECT id, reporter_id, reported_id, status, effect FROM reports WHERE reporter_id = ?1 OR reported_id = ?1',
+    ).bind(id).all();
+    const restores = [];
+    for (const r of userReports) {
+      if (r.reporter_id === id && r.reported_id !== id && r.status === 'active') {
+        const st = await restoreCredit(env, r.reported_id, r.effect);
+        if (st) restores.push(st);
+      }
+    }
     // Children first, so this works whether or not foreign-key cascades are on.
     await env.DB.batch([
+      ...restores,
+      env.DB.prepare('DELETE FROM reports WHERE reporter_id = ?1 OR reported_id = ?1').bind(id),
       env.DB.prepare(
         'DELETE FROM requests WHERE user_id = ?1 OR post_id IN (SELECT id FROM posts WHERE user_id = ?1)',
       ).bind(id),
@@ -235,11 +265,13 @@ async function deleteUsers({ env, request, admin }) {
       env.DB.prepare('DELETE FROM users WHERE id = ?').bind(id),
       logStmt(env, admin, 'delete_user', 'user', id, {
         email: u.email, name: u.display_name, city: u.city, posts: counts.posts, requests: counts.requests,
+        reports: userReports.length,
       }),
     ]);
     // Remove all of this user's uploads (current QR and any leftovers).
     const listed = await env.UPLOADS.list({ prefix: `qr/${id}/` });
     const keys = listed.objects.map((o) => o.key);
+    for (const r of userReports) keys.push(...await evidenceKeys(env, r.id));
     if (keys.length) await env.UPLOADS.delete(keys);
     deleted.push({ id, posts: counts.posts, requests: counts.requests, files: keys.length });
   }
@@ -329,4 +361,102 @@ async function listLogs({ env }) {
   return json({
     logs: results.map((l) => ({ ...l, summary: l.summary ? JSON.parse(l.summary) : null })),
   });
+}
+
+// ---------- reports & credit ----------
+
+const REPORT_SELECT = `
+  SELECT x.*, a.display_name AS reporter_name, a.email AS reporter_email,
+         b.display_name AS reported_name, b.email AS reported_email
+  FROM reports x
+  LEFT JOIN users a ON a.id = x.reporter_id
+  LEFT JOIN users b ON b.id = x.reported_id`;
+
+const keyCount = (s) => { try { return JSON.parse(s || '[]').length; } catch { return 0; } };
+
+function shapeAdminReport(r) {
+  const files = (kind, n) => Array.from({ length: n }, (_, i) => `/api/reports/${r.id}/files/${kind}/${i}`);
+  return {
+    id: r.id, status: r.status, effect: r.effect, reason: r.reason, created_at: r.created_at,
+    appeal_deadline: r.appeal_deadline, appeal_reason: r.appeal_reason, appealed_at: r.appealed_at,
+    trip: r.trip ? JSON.parse(r.trip) : null,
+    evidence: files('report', keyCount(r.evidence)),
+    appeal_evidence: files('appeal', keyCount(r.appeal_evidence)),
+    reporter: { id: r.reporter_id, name: r.reporter_name, email: r.reporter_email },
+    reported: { id: r.reported_id, name: r.reported_name, email: r.reported_email },
+  };
+}
+
+async function evidenceKeys(env, reportId) {
+  const listed = await env.UPLOADS.list({ prefix: `evidence/${reportId}/` });
+  return listed.objects.map((o) => o.key);
+}
+
+async function listReports({ env, url }) {
+  const status = url.searchParams.get('status');
+  const where = status === 'active' || status === 'appealed' ? 'WHERE x.status = ?' : '';
+  const stmt = env.DB.prepare(`${REPORT_SELECT} ${where} ORDER BY x.created_at DESC LIMIT 300`);
+  const { results } = await (where ? stmt.bind(status) : stmt).all();
+  return json({ reports: results.map(shapeAdminReport) });
+}
+
+/** Delete reports. An un-appealed report still counts against the user, so its point comes back. */
+async function deleteReports({ env, request, admin }) {
+  const ids = await readIds(request);
+  let deleted = 0;
+  let restored = 0;
+  for (const id of ids) {
+    const r = await env.DB.prepare(`${REPORT_SELECT} WHERE x.id = ?`).bind(id).first();
+    if (!r) continue;
+    const restore = r.status === 'active' ? await restoreCredit(env, r.reported_id, r.effect) : null;
+    await env.DB.batch([
+      ...(restore ? [restore] : []),
+      env.DB.prepare('DELETE FROM reports WHERE id = ?').bind(id),
+      logStmt(env, admin, 'delete_report', 'report', id, {
+        reporter: r.reporter_email, reported: r.reported_email, status: r.status, effect: r.effect,
+        restored: !!restore, reason: r.reason.slice(0, 100),
+      }),
+    ]);
+    const keys = await evidenceKeys(env, id);
+    if (keys.length) await env.UPLOADS.delete(keys);
+    deleted++;
+    if (restore) restored++;
+  }
+  return json({ ok: true, deleted, restored });
+}
+
+/** Users who are blacklisted, banned, or below full credit. */
+async function listRestricted({ env }) {
+  const { results } = await env.DB.prepare(
+    `SELECT u.id, u.email, u.display_name, u.avatar_url, u.google_sub,
+            u.credit, u.credit_at, u.ban_count, u.banned_until, u.blacklisted_at,
+            (SELECT COUNT(*) FROM reports x WHERE x.reported_id = u.id) AS report_count
+     FROM users u
+     WHERE u.blacklisted_at IS NOT NULL OR u.credit < 3 OR u.ban_count > 0
+     ORDER BY (u.blacklisted_at IS NOT NULL) DESC, u.credit ASC, u.updated_at DESC LIMIT 300`,
+  ).all();
+  return json({
+    users: results
+      .map((u) => ({
+        id: u.id, email: u.email, name: u.display_name, avatar: u.avatar_url, is_dev: isDev(u),
+        is_password: isPw(u), report_count: u.report_count, credit: creditOf(u),
+      }))
+      // Credit may have recovered since the row was written.
+      .filter((u) => u.credit.blacklisted || u.credit.restricted || u.credit.credit < 3 || u.credit.ban_count > 0),
+  });
+}
+
+async function setCredit({ env, request, admin }, id) {
+  const { action } = await readJson(request);
+  if (action !== 'reset' && action !== 'blacklist') throw new HttpError(400, '操作不对');
+  if (id === admin.id && action === 'blacklist') throw new HttpError(400, '不能拉黑你自己');
+  const u = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(id).first();
+  if (!u) throw new HttpError(404, '用户不存在');
+  await env.DB.batch([
+    action === 'reset' ? resetCreditStmt(env, id) : blacklistStmt(env, id),
+    logStmt(env, admin, action === 'reset' ? 'reset_credit' : 'blacklist_user', 'user', id, {
+      email: u.email, name: u.display_name, before: creditOf(u),
+    }),
+  ]);
+  return json({ ok: true });
 }
