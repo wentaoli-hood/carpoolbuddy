@@ -196,6 +196,7 @@ function renderNav(path) {
   nav.innerHTML = link('#/', '找车 / 找人', path === '/')
     + link('#/new', '发布', path === '/new')
     + link('#/mine', '我的帖子', path === '/mine')
+    + (state.me.is_admin ? link('#/admin', '管理', path.startsWith('/admin')) : '')
     + `<a href="#/me" class="${path === '/me' ? 'active' : ''}" title="我的资料">${avatar(state.me.avatar_url, state.me.display_name)}</a>`;
 }
 
@@ -220,6 +221,8 @@ async function router() {
     [/^\/edit\/([\w-]+)$/, (m) => formPage({ editId: m[1] })],
     [/^\/me$/, () => profilePage(query)],
     [/^\/mine$/, () => minePage(query)],
+    [/^\/admin$/, () => adminPage(query)],
+    [/^\/admin\/user\/([\w-]+)$/, (m) => adminUserPage(m[1])],
   ];
   for (const [re, fn] of routes) {
     const m = path.match(re);
@@ -840,6 +843,296 @@ async function minePage(query) {
       ${r.owner_contact ? `<div style="margin-top:10px">${contactBlock(r.owner_contact, `${r.post.owner.name} 的联系方式`)}</div>` : ''}
     </div>`).join('');
   return `<h1>我的帖子</h1>${tabs}<div class="stack">${list || '<div class="card empty">还没有申请过别人的行程。<br><br><a href="#/">去看看</a></div>'}</div>`;
+}
+
+// ---------- admin ----------
+
+function requireAdmin() {
+  requireLogin();
+  if (!state.me.is_admin) throw new Error('页面不存在');
+}
+
+const fmtBytes = (n) => {
+  if (n == null) return '—';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 ** 2).toFixed(1)} MB`;
+};
+const fmtDate = (iso) => {
+  const d = new Date(iso);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+const POST_STATUS = {
+  open: '<span class="badge ok">进行中</span>',
+  past: '<span class="badge gray">已过期</span>',
+  closed: '<span class="badge gray">已关闭</span>',
+};
+const devTag = (isDevUser) => (isDevUser ? ' <span class="badge warn">测试账号</span>' : '');
+
+function adminTabs(tab) {
+  const t = (k, label) => `<button type="button" class="${tab === k ? 'on' : ''}" onclick="location.hash='#/admin?tab=${k}'">${label}</button>`;
+  return `<div class="seg" style="margin-bottom:14px">${t('overview', '总览')}${t('users', '用户')}${t('posts', '帖子')}${t('logs', '操作日志')}</div>`;
+}
+
+async function adminPage(query) {
+  requireAdmin();
+  const tab = ['overview', 'users', 'posts', 'logs'].includes(query.get('tab')) ? query.get('tab') : 'overview';
+  const head = `<h1>管理后台</h1>${adminTabs(tab)}`;
+  if (tab === 'overview') return head + await adminOverview();
+  if (tab === 'users') { await adminUsers(head, query); return undefined; }
+  if (tab === 'posts') { await adminPosts(head, query); return undefined; }
+  return head + await adminLogs();
+}
+
+function barChart(title, rows) {
+  // Last 30 days, one bar per day (UTC days).
+  const map = Object.fromEntries(rows.map((r) => [r.day, r.n]));
+  const days = [];
+  for (let i = 29; i >= 0; i--) days.push(new Date(Date.now() - i * 86400_000).toISOString().slice(0, 10));
+  const max = Math.max(1, ...days.map((d) => map[d] || 0));
+  const total = days.reduce((s, d) => s + (map[d] || 0), 0);
+  return `
+    <div class="card">
+      <div class="row between"><h3 style="margin:0">${esc(title)}</h3><span class="small muted">30 天共 ${total}</span></div>
+      <div class="bars">${days.map((d) => `<div class="bar" title="${d}：${map[d] || 0}" style="height:${((map[d] || 0) / max) * 100}%"></div>`).join('')}</div>
+      <div class="row between small muted"><span>${days[0].slice(5)}</span><span>今天</span></div>
+    </div>`;
+}
+
+async function adminOverview() {
+  const s = await api('/admin/stats');
+  const stat = (label, value, sub = '') => `<div class="stat"><div class="stat-v">${esc(value)}</div><div class="stat-l">${esc(label)}</div>${sub ? `<div class="small muted">${esc(sub)}</div>` : ''}</div>`;
+  const r = s.requests;
+  const list = (rows, label) => rows.length
+    ? rows.map((x) => `<div class="row between"><span>${esc(label(x))}</span><strong>${x.n}</strong></div>`).join('')
+    : '<div class="muted">暂无数据</div>';
+  return `
+    <div class="stats">
+      ${stat('用户', s.users.total, `近 7 天 +${s.users.d7} · 30 天 +${s.users.d30}`)}
+      ${stat('帖子', s.posts.total, `近 7 天 +${s.posts.d7} · 30 天 +${s.posts.d30}`)}
+      ${stat('进行中', s.posts.open, `已过期 ${s.posts.past} · 已关闭 ${s.posts.closed}`)}
+      ${stat('车主 / 乘客帖', `${s.posts.driver} / ${s.posts.rider}`)}
+      ${stat('申请', Object.values(r).reduce((a, b) => a + b, 0), `等待 ${r.pending || 0} · 确认 ${r.accepted || 0} · 婉拒 ${r.declined || 0} · 取消 ${r.cancelled || 0}`)}
+      ${stat('有车用户', s.vehicles, `登录中的用户 ${s.active_users}`)}
+    </div>
+    <div class="stack" style="margin-top:12px">
+      ${barChart('每天新增用户', s.daily_users)}
+      ${barChart('每天新增帖子', s.daily_posts)}
+      <div class="two-col">
+        <div class="card stack"><h3 style="margin:0">各城市帖子</h3>${list(s.by_city, (x) => cityName(x.city) || '未设置')}</div>
+        <div class="card stack"><h3 style="margin:0">热门雪场 Top 10</h3>${list(s.by_resort, (x) => x.name)}</div>
+      </div>
+      <div class="card">
+        <h3>存储用量（免费额度）</h3>
+        <dl class="kv">
+          <dt>D1 数据库</dt><dd>${fmtBytes(s.storage.db_bytes)} / 500 MB</dd>
+          <dt>R2 二维码</dt><dd>${s.storage.qr_count} 张，${fmtBytes(s.storage.qr_bytes)} / 10 GB</dd>
+        </dl>
+      </div>
+    </div>`;
+}
+
+/** Shared multi-select + bulk-delete bar for admin tables. */
+function bindBulk(container, { noun, onDelete, describe }) {
+  const bar = container.querySelector('.bulkbar');
+  const boxes = () => [...container.querySelectorAll('input[data-sel]')];
+  const update = () => {
+    const sel = boxes().filter((b) => b.checked);
+    bar.classList.toggle('hidden', sel.length === 0);
+    bar.querySelector('.bulk-count').textContent = `已选 ${sel.length} 个${noun}`;
+  };
+  container.querySelector('input[data-all]')?.addEventListener('change', (e) => {
+    boxes().forEach((b) => { if (!b.disabled) b.checked = e.target.checked; });
+    update();
+  });
+  boxes().forEach((b) => b.addEventListener('change', update));
+  bar.querySelector('.bulk-delete').addEventListener('click', async () => {
+    const ids = boxes().filter((b) => b.checked).map((b) => b.dataset.sel);
+    if (!ids.length) return;
+    if (!confirm(`${describe(ids)}\n\n这是永久删除，无法撤销。确定吗？`)) return;
+    try { const msg = await onDelete(ids); toast(msg); router(); }
+    catch (err) { toast(err.message, true); }
+  });
+}
+
+async function adminUsers(head, query) {
+  const q = query.get('q') || '';
+  const { users } = await api(`/admin/users?q=${encodeURIComponent(q)}`);
+  const rows = users.map((u) => `
+    <tr>
+      <td><input type="checkbox" data-sel="${u.id}" ${u.is_self ? 'disabled title="不能删除自己"' : ''}></td>
+      <td><a href="#/admin/user/${u.id}" class="row" style="gap:8px;flex-wrap:nowrap">${avatar(u.avatar, u.name)}<span>${esc(u.name)}${devTag(u.is_dev)}${u.is_self ? ' <span class="badge ok">我</span>' : ''}<br><span class="small muted">${esc(u.email)}</span></span></a></td>
+      <td>${esc(cityName(u.city) || '—')}</td>
+      <td>${u.has_vehicle ? '🚗' : ''}</td>
+      <td>${u.post_count}</td>
+      <td>${u.request_count}</td>
+      <td class="small muted">${fmtDate(u.created_at)}</td>
+    </tr>`).join('');
+  app.innerHTML = `${head}
+    <form class="row" id="user-search" style="margin-bottom:12px">
+      <input name="q" class="grow" placeholder="搜昵称或邮箱" value="${esc(q)}"><button class="btn" type="submit">搜索</button>
+    </form>
+    <div class="card" id="user-table">
+      <div class="bulkbar hidden"><span class="bulk-count"></span><button class="btn sm danger bulk-delete" type="button">删除所选用户</button></div>
+      <div class="table-wrap"><table class="tbl">
+        <thead><tr><th><input type="checkbox" data-all></th><th>用户</th><th>城市</th><th>车</th><th>帖子</th><th>申请</th><th>注册</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="7" class="muted">没有用户</td></tr>'}</tbody>
+      </table></div>
+      <div class="small muted" style="margin-top:8px">共 ${users.length} 人（最多显示 300）</div>
+    </div>`;
+  document.getElementById('user-search').addEventListener('submit', (e) => {
+    e.preventDefault();
+    location.hash = `#/admin?tab=users&q=${encodeURIComponent(new FormData(e.target).get('q'))}`;
+  });
+  const byId = Object.fromEntries(users.map((u) => [u.id, u]));
+  bindBulk(document.getElementById('user-table'), {
+    noun: '用户',
+    describe: (ids) => {
+      const posts = ids.reduce((s, id) => s + byId[id].post_count, 0);
+      return `将删除 ${ids.length} 个用户，连同他们的 ${posts} 条帖子、所有申请、车辆、登录状态和二维码图片。`;
+    },
+    onDelete: async (ids) => {
+      const r = await api('/admin/users/delete', { method: 'POST', body: { ids } });
+      return `已删除 ${r.deleted.length} 个用户`;
+    },
+  });
+}
+
+async function adminPosts(head, query) {
+  const params = new URLSearchParams();
+  for (const k of ['status', 'city', 'q', 'user']) if (query.get(k)) params.set(k, query.get(k));
+  const { posts } = await api(`/admin/posts?${params}`);
+  const rows = posts.map((p) => `
+    <tr>
+      <td><input type="checkbox" data-sel="${p.id}"></td>
+      <td><a href="#/post/${p.id}">${esc(p.origin)} → ${esc(p.destination)}</a><br><span class="small muted">${p.kind === 'driver' ? '🚗 车主' : '🙋 乘客'} · ${esc(cityName(p.city) || '—')}</span></td>
+      <td><a href="#/admin/user/${p.owner.id}">${esc(p.owner.name)}</a>${devTag(p.owner.is_dev)}<br><span class="small muted">${esc(p.owner.email)}</span></td>
+      <td class="small">${esc(fmtTime(p.depart_at))}</td>
+      <td>${POST_STATUS[p.status]}</td>
+      <td>${p.request_count}</td>
+    </tr>`).join('');
+  const sel = (name, opts, cur) => `<select name="${name}" class="pick">${opts.map(([v, l]) => `<option value="${v}" ${v === (cur || '') ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
+  app.innerHTML = `${head}
+    <form class="pickers" id="post-filter" style="margin-bottom:12px">
+      ${sel('status', [['', '全部状态'], ['open', '进行中'], ['past', '已过期'], ['closed', '已关闭']], query.get('status'))}
+      ${sel('city', [['', '全部城市'], ...cities().map((c) => [c.code, c.name])], query.get('city'))}
+      <input name="q" placeholder="搜路线 / 发帖人" value="${esc(query.get('q'))}" style="width:auto;flex:1;min-width:140px">
+      ${query.get('user') ? `<input type="hidden" name="user" value="${esc(query.get('user'))}">` : ''}
+      <button class="btn" type="submit">筛选</button>
+    </form>
+    <div class="card" id="post-table">
+      <div class="bulkbar hidden"><span class="bulk-count"></span><button class="btn sm danger bulk-delete" type="button">删除所选帖子</button></div>
+      <div class="table-wrap"><table class="tbl">
+        <thead><tr><th><input type="checkbox" data-all></th><th>路线</th><th>发帖人</th><th>出发</th><th>状态</th><th>申请</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="6" class="muted">没有帖子</td></tr>'}</tbody>
+      </table></div>
+      <div class="small muted" style="margin-top:8px">共 ${posts.length} 条（最多显示 300）</div>
+    </div>`;
+  const form = document.getElementById('post-filter');
+  const go = () => {
+    const q = new URLSearchParams([['tab', 'posts']]);
+    for (const [k, v] of new FormData(form)) if (v) q.set(k, v);
+    location.hash = `#/admin?${q}`;
+  };
+  form.addEventListener('submit', (e) => { e.preventDefault(); go(); });
+  form.querySelectorAll('select').forEach((s) => s.addEventListener('change', go));
+  const byId = Object.fromEntries(posts.map((p) => [p.id, p]));
+  bindBulk(document.getElementById('post-table'), {
+    noun: '帖子',
+    describe: (ids) => `将删除 ${ids.length} 条帖子，连同它们的 ${ids.reduce((s, id) => s + byId[id].request_count, 0)} 条申请。`,
+    onDelete: async (ids) => {
+      const r = await api('/admin/posts/delete', { method: 'POST', body: { ids } });
+      return `已删除 ${r.posts} 条帖子、${r.requests} 条申请`;
+    },
+  });
+}
+
+const LOG_ACTIONS = { delete_user: '删除用户', delete_post: '删除帖子', force_logout: '强制下线' };
+
+async function adminLogs() {
+  const { logs } = await api('/admin/logs');
+  if (!logs.length) return '<div class="card empty">还没有操作记录。</div>';
+  return `<div class="stack">${logs.map((l) => {
+    const s = l.summary || {};
+    const detail = l.action === 'delete_post'
+      ? `${esc(s.route)} · ${esc(s.owner_email)} · ${s.requests} 条申请`
+      : `${esc(s.name)}（${esc(s.email)}）${l.action === 'delete_user' ? ` · ${s.posts} 条帖子 · ${s.requests} 条申请` : ''}`;
+    return `<div class="card"><div class="row between"><strong>${LOG_ACTIONS[l.action] || esc(l.action)}</strong><span class="small muted">${esc(fmtTime(l.created_at))}</span></div>
+      <div class="small" style="margin-top:4px">${detail}</div>
+      <div class="small muted">操作人：${esc(l.admin_email)}</div></div>`;
+  }).join('')}</div>`;
+}
+
+async function adminUserPage(id) {
+  requireAdmin();
+  const d = await api(`/admin/users/${id}`);
+  const u = d.user;
+  const v = d.vehicle;
+  const postRows = d.posts.map((p) => `
+    <tr><td><input type="checkbox" data-sel="${p.id}"></td>
+      <td><a href="#/post/${p.id}">${esc(p.origin)} → ${esc(p.destination)}</a><br><span class="small muted">${p.kind === 'driver' ? '🚗 车主' : '🙋 乘客'} · ${esc(cityName(p.city) || '—')}</span></td>
+      <td class="small">${esc(fmtTime(p.depart_at))}</td><td>${POST_STATUS[p.status]}</td><td>${p.request_count}</td></tr>`).join('');
+  const reqRows = d.requests.map((r) => `
+    <div class="row between"><span><a href="#/post/${r.post.id}">${esc(r.post.origin)} → ${esc(r.post.destination)}</a>
+      <span class="small muted">· ${esc(r.post.owner_name)} · ${esc(fmtTime(r.post.depart_at))}</span></span>${REQ_STATUS[r.status] || ''}</div>`).join('');
+
+  app.innerHTML = `
+    <p><a href="#/admin?tab=users">← 返回用户列表</a></p>
+    <div class="stack">
+      <div class="card row" style="align-items:flex-start">
+        ${avatar(u.avatar, u.name, 'lg')}
+        <div class="grow">
+          <h1 style="margin:0">${esc(u.name)}${devTag(u.is_dev)}</h1>
+          <div class="muted small">${esc(u.email)} · 注册于 ${fmtDate(u.created_at)} · 登录中的设备 ${u.active_sessions}</div>
+        </div>
+        <div class="actions">
+          <button class="btn sm" id="force-logout" ${u.active_sessions ? '' : 'disabled'}>强制下线</button>
+          ${u.is_self ? '' : '<button class="btn sm danger" id="delete-user">删除用户</button>'}
+        </div>
+      </div>
+      <div class="card">
+        <dl class="kv">
+          <dt>城市</dt><dd>${esc(cityName(u.city) || '—')}</dd>
+          <dt>电话</dt><dd>${esc(u.phone || '—')}</dd>
+          <dt>微信</dt><dd>${esc(u.wechat_id || '—')}${u.has_qr ? ' · 已上传二维码' : ''}</dd>
+          <dt>简介</dt><dd>${esc(u.bio || '—')}</dd>
+          <dt>车辆</dt><dd>${v ? `${esc(v.make_model)}${v.color ? ` · ${esc(v.color)}` : ''} · ${v.seats} 座 · ${esc(v.plate)}` : '—'}</dd>
+        </dl>
+      </div>
+      <div class="card" id="user-posts">
+        <h2>发的帖子（${d.posts.length}）</h2>
+        <div class="bulkbar hidden"><span class="bulk-count"></span><button class="btn sm danger bulk-delete" type="button">删除所选帖子</button></div>
+        ${d.posts.length ? `<div class="table-wrap"><table class="tbl">
+          <thead><tr><th><input type="checkbox" data-all></th><th>路线</th><th>出发</th><th>状态</th><th>申请</th></tr></thead>
+          <tbody>${postRows}</tbody></table></div>` : '<div class="muted">没有帖子</div>'}
+      </div>
+      <div class="card stack"><h2 style="margin:0">提交的申请（${d.requests.length}）</h2>${reqRows || '<div class="muted">没有申请</div>'}</div>
+    </div>`;
+
+  if (d.posts.length) {
+    const byId = Object.fromEntries(d.posts.map((p) => [p.id, p]));
+    bindBulk(document.getElementById('user-posts'), {
+      noun: '帖子',
+      describe: (ids) => `将删除 ${ids.length} 条帖子，连同它们的 ${ids.reduce((s, x) => s + byId[x].request_count, 0)} 条申请。`,
+      onDelete: async (ids) => {
+        const r = await api('/admin/posts/delete', { method: 'POST', body: { ids } });
+        return `已删除 ${r.posts} 条帖子`;
+      },
+    });
+  }
+  document.getElementById('force-logout').addEventListener('click', async () => {
+    if (!confirm(`让 ${u.name} 在所有设备上退出登录？（不会删除数据）`)) return;
+    try { await api(`/admin/users/${u.id}/logout`, { method: 'POST' }); toast('已强制下线'); router(); }
+    catch (err) { toast(err.message, true); }
+  });
+  document.getElementById('delete-user')?.addEventListener('click', async () => {
+    if (!confirm(`将删除用户 ${u.name}（${u.email}），连同 ${d.posts.length} 条帖子、所有申请、车辆、登录状态和二维码图片。\n\n这是永久删除，无法撤销。确定吗？`)) return;
+    try {
+      await api('/admin/users/delete', { method: 'POST', body: { ids: [u.id] } });
+      toast('用户已删除');
+      location.hash = '#/admin?tab=users';
+    } catch (err) { toast(err.message, true); }
+  });
 }
 
 // ---------- boot ----------

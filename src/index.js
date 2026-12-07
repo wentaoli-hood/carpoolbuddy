@@ -1,5 +1,6 @@
 import { handleAuth, getSessionUser } from './auth.js';
 import { handleApi } from './api.js';
+import { handleAdmin } from './admin.js';
 import { HttpError, json } from './util.js';
 
 const SECURITY_HEADERS = {
@@ -22,7 +23,9 @@ export default {
           if (!origin || origin !== url.origin) throw new HttpError(403, '请求来源不对');
         }
         const user = await getSessionUser(request, env);
-        res = await handleApi(request, env, url, user);
+        res = url.pathname.startsWith('/api/admin/') || url.pathname === '/api/admin'
+          ? await handleAdmin(request, env, url, user)
+          : await handleApi(request, env, url, user);
       } else {
         res = await env.ASSETS.fetch(request);
       }

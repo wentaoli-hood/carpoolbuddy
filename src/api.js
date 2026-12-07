@@ -1,5 +1,6 @@
 import { HttpError, json, readJson, str, int, nowIso, newId } from './util.js';
 import { devLoginEnabled } from './auth.js';
+import { isAdmin } from './admin.js';
 import {
   CITIES, CATEGORIES, RESORTS, OTHER_RESORT, isCity, isCategory, findResort,
 } from './catalog.js';
@@ -212,6 +213,7 @@ async function getMe({ env, url, user }) {
       wechat_id: user.wechat_id,
       bio: user.bio,
       qr_url: qrUrl(user),
+      is_admin: isAdmin(env, url, user),
     },
     vehicle: vehicle
       ? { make_model: vehicle.make_model, color: vehicle.color, seats: vehicle.seats, plate: vehicle.plate }

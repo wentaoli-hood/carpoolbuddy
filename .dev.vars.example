@@ -4,3 +4,6 @@ GOOGLE_CLIENT_ID=
 GOOGLE_CLIENT_SECRET=
 # Shows "login as Alice/Bob" buttons. Only works on localhost.
 DEV_LOGIN=1
+# Comma-separated Google emails with access to the admin back office (#/admin).
+# Locally, log in with "/auth/dev?name=Admin" to use admin@dev.local.
+ADMIN_EMAILS=admin@dev.local
