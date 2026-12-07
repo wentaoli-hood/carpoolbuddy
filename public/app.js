@@ -102,6 +102,33 @@ function contactBlock(c, title = '联系方式') {
   return `<div class="contact"><strong>${esc(title)}</strong>${parts.join('')}</div>`;
 }
 
+// ---------- cities ----------
+
+const CITY_KEY = 'cb_city';
+const cities = () => state.config.cities || [];
+const cityName = (code) => cities().find((c) => c.code === code)?.name || '';
+
+function cityOptions(selected, placeholder) {
+  return (placeholder !== undefined ? `<option value="">${esc(placeholder)}</option>` : '')
+    + cities().map((c) => `<option value="${c.code}" ${c.code === selected ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
+}
+
+/** City shown on the home page: URL > last choice on this device > profile city > all. */
+function currentCity(query) {
+  if (query.has('city')) return query.get('city');
+  try {
+    const saved = localStorage.getItem(CITY_KEY);
+    if (saved !== null) return saved;
+  } catch { /* storage unavailable */ }
+  return state.me?.city || '';
+}
+
+function rememberCity(code) {
+  try { localStorage.setItem(CITY_KEY, code); } catch { /* storage unavailable */ }
+}
+
+const cityTag = (code) => (code ? `<span>📍 ${esc(cityName(code))}</span>` : '');
+
 function profileComplete() {
   return !!(state.me && (state.me.phone || state.me.wechat_id));
 }
@@ -197,8 +224,10 @@ async function homePage(query) {
   const from = query.get('from') || '';
   const to = query.get('to') || '';
   const date = query.get('date') || '';
+  const city = currentCity(query);
   const params = new URLSearchParams();
   if (kind) params.set('kind', kind);
+  if (city) params.set('city', city);
   if (from) params.set('from', from);
   if (to) params.set('to', to);
   if (date) {
@@ -215,6 +244,7 @@ async function homePage(query) {
       <div class="row between">${kindBadge(p.kind)}<span class="small muted">${esc(fmtTime(p.depart_at))}</span></div>
       <div class="route">${esc(p.origin)}<span class="arrow">→</span>${esc(p.destination)}</div>
       <div class="meta">
+        ${city ? '' : cityTag(p.city)}
         <span>👥 ${esc(seatsText(p))}</span>
         ${p.price ? `<span>💰 ${esc(p.price)}</span>` : ''}
         ${p.vehicle ? `<span>🚙 ${esc(p.vehicle.model)}${p.vehicle.color ? ` · ${esc(p.vehicle.color)}` : ''}</span>` : ''}
@@ -229,6 +259,9 @@ async function homePage(query) {
       <div class="muted">车主发布空座，乘客发布行程，双方互相选择，确认后交换联系方式。</div>
     </section>
     <form class="filters" id="filters">
+      <label class="city-pick">📍
+        <select name="city" id="city-select" aria-label="城市">${cityOptions(city, '全部城市')}</select>
+      </label>
       <div class="row between">
         <div class="seg" role="tablist">
           ${segBtn('', '全部')}${segBtn('driver', '🚗 车主发布')}${segBtn('rider', '🙋 乘客发布')}
@@ -243,19 +276,22 @@ async function homePage(query) {
       </div>
     </form>
     <div class="stack">
-      ${cards || '<div class="card empty">暂时没有符合条件的行程。<br>要不你先发一个？</div>'}
+      ${cards || `<div class="card empty">${city ? `${esc(cityName(city))}暂时` : '暂时'}没有符合条件的行程。<br>要不你先发一个？</div>`}
     </div>`;
 
   const form = document.getElementById('filters');
   const go = (k) => {
     const fd = new FormData(form);
     const q = new URLSearchParams();
+    q.set('city', fd.get('city') || '');
+    rememberCity(fd.get('city') || '');
     if (k) q.set('kind', k);
     for (const key of ['from', 'to', 'date']) if (fd.get(key)) q.set(key, fd.get(key));
     location.hash = `#/?${q}`;
   };
   form.addEventListener('submit', (e) => { e.preventDefault(); go(kind); });
   form.querySelectorAll('[data-kind]').forEach((b) => b.addEventListener('click', () => go(b.dataset.kind)));
+  document.getElementById('city-select').addEventListener('change', () => go(kind));
 }
 
 function loginPage() {
@@ -296,6 +332,7 @@ async function postPage(id) {
       <div class="row between">${kindBadge(p.kind)}${postStatusBadge(p)}</div>
       <h1 style="margin:10px 0 14px">${esc(p.origin)}<span class="arrow">→</span>${esc(p.destination)}</h1>
       <dl class="kv">
+        ${p.city ? `<dt>城市</dt><dd>📍 ${esc(cityName(p.city))}</dd>` : ''}
         <dt>出发时间</dt><dd>${esc(fmtTime(p.depart_at))}</dd>
         <dt>${p.kind === 'driver' ? '座位' : '人数'}</dt><dd>${esc(seatsText(p))}</dd>
         ${p.price ? `<dt>价格</dt><dd>${esc(p.price)}</dd>` : ''}
@@ -466,6 +503,7 @@ async function formPage({ editId, query }) {
   const title = { new: '发布行程', edit: '编辑帖子', repost: '再发一次' }[mode];
   const departValue = mode === 'edit' && base ? toLocalInput(base.depart_at) : '';
   const minValue = toLocalInput(new Date().toISOString());
+  const defaultCity = base?.city || currentCity(new URLSearchParams()) || state.me.city || '';
 
   app.innerHTML = `
     <h1>${title}</h1>
@@ -481,9 +519,11 @@ async function formPage({ editId, query }) {
         </div>
         ${!hasVehicle && mode !== 'edit' ? '<div class="small muted" style="margin-top:6px">想以车主身份发布？先去 <a href="#/me">我的资料</a> 添加车辆。</div>' : ''}
       </div>
+      <label class="field">城市 <span class="hint">按出发地所在城市选，别人会在这个城市的列表里看到你的帖子</span>
+        <select name="city" required>${cityOptions(defaultCity, '请选择城市')}</select></label>
       <div class="two">
-        <label class="field">出发地<input name="origin" required maxlength="80" placeholder="例如：UIUC 主校区" value="${esc(base?.origin)}"></label>
-        <label class="field">目的地<input name="destination" required maxlength="80" placeholder="例如：芝加哥 O'Hare 机场" value="${esc(base?.destination)}"></label>
+        <label class="field">出发地<input name="origin" required maxlength="80" placeholder="例如：UofT 圣乔治校区" value="${esc(base?.origin)}"></label>
+        <label class="field">目的地<input name="destination" required maxlength="80" placeholder="例如：皮尔逊机场 YYZ" value="${esc(base?.destination)}"></label>
       </div>
       <div class="two">
         <label class="field">出发时间<input name="depart_at" type="datetime-local" required min="${minValue}" value="${departValue}"></label>
@@ -519,6 +559,7 @@ async function formPage({ editId, query }) {
     const fd = new FormData(form);
     const body = {
       kind,
+      city: fd.get('city'),
       origin: fd.get('origin'),
       destination: fd.get('destination'),
       depart_at: fd.get('depart_at') ? new Date(fd.get('depart_at')).toISOString() : '',
@@ -549,7 +590,7 @@ async function profilePage(query) {
   const v = state.vehicle;
   app.innerHTML = `
     <h1>我的资料</h1>
-    ${query.get('welcome') ? '<div class="notice info" style="margin-bottom:12px">👋 欢迎！先填一下联系方式，别人接受你的申请后才能联系到你。有车的话顺便加上车辆信息。</div>' : ''}
+    ${query.get('welcome') ? '<div class="notice info" style="margin-bottom:12px">👋 欢迎！先选一下所在城市、填一下联系方式，别人接受你的申请后才能联系到你。有车的话顺便加上车辆信息。</div>' : ''}
     <div class="stack">
       <div class="card row">
         ${avatar(me.avatar_url, me.display_name, 'lg')}
@@ -559,9 +600,13 @@ async function profilePage(query) {
 
       <form class="card form" id="profile-form">
         <h2 style="margin:0">基本信息</h2>
-        <label class="field">昵称<input name="display_name" required maxlength="40" value="${esc(me.display_name)}"></label>
         <div class="two">
-          <label class="field">电话<input name="phone" type="tel" maxlength="30" placeholder="+1 217 555 0123" value="${esc(me.phone)}"></label>
+          <label class="field">昵称<input name="display_name" required maxlength="40" value="${esc(me.display_name)}"></label>
+          <label class="field">所在城市 <span class="hint">首页默认显示这个城市</span>
+            <select name="city" required>${cityOptions(me.city, '请选择城市')}</select></label>
+        </div>
+        <div class="two">
+          <label class="field">电话<input name="phone" type="tel" maxlength="30" placeholder="+1 416 555 0123" value="${esc(me.phone)}"></label>
           <label class="field">微信号<input name="wechat_id" maxlength="50" value="${esc(me.wechat_id)}"></label>
         </div>
         <label class="field">一句话介绍 <span class="hint">可选，比如学校/专业、是否抽烟、喜欢安静</span>
@@ -613,7 +658,10 @@ async function profilePage(query) {
     e.preventDefault();
     const fd = new FormData(pf);
     try {
+      const cityChanged = fd.get('city') !== me.city;
       await api('/me', { method: 'PUT', body: Object.fromEntries(fd) });
+      // Changing your city also switches the home page to it.
+      if (cityChanged) rememberCity(fd.get('city'));
       await loadMe();
       renderNav('/me');
       toast('已保存');
@@ -671,7 +719,7 @@ async function minePage(query) {
         <div class="row between">${kindBadge(p.kind)}${postStatusBadge(p)}</div>
         <a href="#/post/${p.id}" style="color:inherit"><div class="post-card"><div class="route">${esc(p.origin)}<span class="arrow">→</span>${esc(p.destination)}</div></div></a>
         <div class="meta row small muted" style="gap:4px 14px">
-          <span>🕐 ${esc(fmtTime(p.depart_at))}</span><span>👥 ${esc(seatsText(p))}</span>
+          ${cityTag(p.city)}<span>🕐 ${esc(fmtTime(p.depart_at))}</span><span>👥 ${esc(seatsText(p))}</span>
           ${p.pending_count ? `<span class="badge warn">${p.pending_count} 条新申请</span>` : ''}
         </div>
         <div class="actions" style="margin-top:10px">

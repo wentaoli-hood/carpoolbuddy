@@ -130,8 +130,8 @@ async function startSession(env, user, secure, extraCookies) {
     env.DB.prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)')
       .bind(await sha256Hex(token), user.id, expires),
   ]);
-  // New users (no contact info yet) land on the profile page first.
-  const next = user.phone || user.wechat_id ? '/#/' : '/#/me?welcome=1';
+  // Users without contact info or a city land on the profile page first.
+  const next = (user.phone || user.wechat_id) && user.city ? '/#/' : '/#/me?welcome=1';
   return redirect(next, [
     ...extraCookies,
     serializeCookie(SESSION_COOKIE, token, { maxAge: SESSION_DAYS * 86400, secure }),

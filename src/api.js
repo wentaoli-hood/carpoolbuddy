@@ -6,6 +6,25 @@ const QR_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
 // Posts stay visible in the public list until this long after departure.
 const LIST_GRACE_MS = 60 * 60 * 1000;
 
+// Supported cities. To add one, append here; the front end reads this list from /api/me.
+export const CITIES = [
+  { code: 'toronto', name: '多伦多' },
+  { code: 'ottawa', name: '渥太华' },
+  { code: 'montreal', name: '蒙特利尔' },
+  { code: 'calgary', name: '卡尔加里' },
+  { code: 'vancouver', name: '温哥华' },
+];
+const isCity = (c) => CITIES.some((x) => x.code === c);
+
+function cityField(value, { required }) {
+  if (value == null || value === '') {
+    if (required) throw new HttpError(400, '请选择城市');
+    return null;
+  }
+  if (!isCity(value)) throw new HttpError(400, '不支持这个城市');
+  return value;
+}
+
 export async function handleApi(request, env, url, user) {
   const parts = url.pathname.replace(/^\/api\/?/, '').split('/').filter(Boolean);
   const method = request.method === 'HEAD' ? 'GET' : request.method;
@@ -93,6 +112,7 @@ function shapePost(row) {
   return {
     id: row.id,
     kind: row.kind,
+    city: row.city,
     origin: row.origin,
     destination: row.destination,
     depart_at: row.depart_at,
@@ -138,6 +158,7 @@ function parsePostBody(body, { vehicle }) {
   const maxSeats = kind === 'driver' ? vehicle.seats : 8;
   return {
     kind,
+    city: cityField(body.city, { required: true }),
     origin: str(body.origin, '出发地', { max: 80, required: true }),
     destination: str(body.destination, '目的地', { max: 80, required: true }),
     depart_at: new Date(departMs).toISOString(),
@@ -156,6 +177,7 @@ async function getMe({ env, url, user }) {
   const config = {
     devLogin: devLoginEnabled(env, url),
     googleConfigured: !!(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET),
+    cities: CITIES,
   };
   if (!user) return json({ user: null, vehicle: null, config });
   const vehicle = await getVehicle(env, user.id);
@@ -165,6 +187,7 @@ async function getMe({ env, url, user }) {
       email: user.email,
       avatar_url: user.avatar_url,
       display_name: user.display_name,
+      city: user.city,
       phone: user.phone,
       wechat_id: user.wechat_id,
       bio: user.bio,
@@ -181,13 +204,14 @@ async function updateMe({ env, request, user }) {
   requireUser(user);
   const body = await readJson(request);
   const display_name = str(body.display_name, '昵称', { max: 40, required: true });
+  const city = cityField(body.city, { required: true });
   const phone = str(body.phone, '电话', { max: 30 });
   const wechat_id = str(body.wechat_id, '微信号', { max: 50 });
   const bio = str(body.bio, '简介', { max: 300 });
   if (phone && !/^[0-9+\-() ]{5,30}$/.test(phone)) throw new HttpError(400, '电话格式不对');
   await env.DB.prepare(
-    'UPDATE users SET display_name = ?, phone = ?, wechat_id = ?, bio = ?, updated_at = ? WHERE id = ?',
-  ).bind(display_name, phone, wechat_id, bio, nowIso(), user.id).run();
+    'UPDATE users SET display_name = ?, city = ?, phone = ?, wechat_id = ?, bio = ?, updated_at = ? WHERE id = ?',
+  ).bind(display_name, city, phone, wechat_id, bio, nowIso(), user.id).run();
   return json({ ok: true });
 }
 
@@ -270,6 +294,9 @@ async function listPosts({ env, url }) {
   const kind = q.get('kind');
   if (kind === 'driver' || kind === 'rider') { where.push('p.kind = ?'); binds.push(kind); }
 
+  const city = q.get('city');
+  if (city && isCity(city)) { where.push('p.city = ?'); binds.push(city); }
+
   // Date filter: client sends the local day as an ISO range.
   const after = Date.parse(q.get('after') || '');
   const before = Date.parse(q.get('before') || '');
@@ -345,9 +372,9 @@ async function createPost({ env, request, user }) {
   const id = newId();
   const now = nowIso();
   await env.DB.prepare(
-    `INSERT INTO posts (id, user_id, kind, origin, destination, depart_at, seats, price, notes, status, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
-  ).bind(id, user.id, data.kind, data.origin, data.destination, data.depart_at,
+    `INSERT INTO posts (id, user_id, kind, city, origin, destination, depart_at, seats, price, notes, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
+  ).bind(id, user.id, data.kind, data.city, data.origin, data.destination, data.depart_at,
     data.seats, data.price, data.notes, now, now).run();
   return json({ id }, 201);
 }
@@ -360,9 +387,9 @@ async function updatePost(ctx, id) {
     throw new HttpError(400, `已经确认了 ${row.accepted_seats} 位乘客，空座数不能少于这个数`);
   }
   await ctx.env.DB.prepare(
-    `UPDATE posts SET origin = ?, destination = ?, depart_at = ?, seats = ?, price = ?, notes = ?, updated_at = ?
+    `UPDATE posts SET city = ?, origin = ?, destination = ?, depart_at = ?, seats = ?, price = ?, notes = ?, updated_at = ?
      WHERE id = ?`,
-  ).bind(data.origin, data.destination, data.depart_at, data.seats, data.price, data.notes, nowIso(), id).run();
+  ).bind(data.city, data.origin, data.destination, data.depart_at, data.seats, data.price, data.notes, nowIso(), id).run();
   return json({ ok: true });
 }
 
