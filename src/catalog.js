@@ -2,15 +2,15 @@
 // The front end reads all of this from /api/me (config), so edit it only here.
 
 export const CITIES = [
-  { code: 'toronto', name: '多伦多' },
-  { code: 'ottawa', name: '渥太华' },
-  { code: 'montreal', name: '蒙特利尔' },
-  { code: 'calgary', name: '卡尔加里' },
-  { code: 'vancouver', name: '温哥华' },
+  { code: 'toronto', name: '多伦多', en: 'Toronto' },
+  { code: 'ottawa', name: '渥太华', en: 'Ottawa' },
+  { code: 'montreal', name: '蒙特利尔', en: 'Montreal' },
+  { code: 'calgary', name: '卡尔加里', en: 'Calgary' },
+  { code: 'vancouver', name: '温哥华', en: 'Vancouver' },
 ];
 
 export const CATEGORIES = [
-  { code: 'ski', name: '滑雪', icon: '⛷' },
+  { code: 'ski', name: '滑雪', en: 'Skiing', icon: '⛷' },
 ];
 
 // Canadian ski resorts within ~8 hours' drive of each city.
