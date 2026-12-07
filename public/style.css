@@ -168,6 +168,8 @@ textarea { min-height: 80px; resize: vertical; }
 .filters { display: grid; gap: 10px; margin-bottom: 16px; }
 .city-pick { display: flex; align-items: center; gap: 6px; font-size: 18px; }
 .city-pick select { width: auto; font-size: 16px; font-weight: 600; padding: 6px 10px; }
+.pickers { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.pickers select.pick { width: auto; max-width: 100%; padding: 6px 10px; }
 .filters .inputs { display: grid; grid-template-columns: 1fr 1fr 150px auto; gap: 8px; }
 @media (max-width: 640px) { .filters .inputs { grid-template-columns: 1fr 1fr; } }
 

@@ -129,6 +129,45 @@ function rememberCity(code) {
 
 const cityTag = (code) => (code ? `<span>📍 ${esc(cityName(code))}</span>` : '');
 
+// ---------- categories & resorts ----------
+
+const OTHER_RESORT = 'other';
+const categories = () => state.config.categories || [];
+const category = (code) => categories().find((c) => c.code === code);
+const resortByCode = (code) => (state.config.resorts || []).find((r) => r.code === code);
+const resortName = (r) => (r.zh ? `${r.name} ${r.zh}` : r.name);
+
+function driveText(min) {
+  if (min < 60) return `约 ${min} 分钟`;
+  const h = Math.round((min / 60) * 2) / 2;
+  return `约 ${h} 小时`;
+}
+
+/** Resorts near a city, nearest first. */
+function resortsFor(city) {
+  return (state.config.resorts || [])
+    .filter((r) => r.drive[city])
+    .sort((a, b) => a.drive[city] - b.drive[city]);
+}
+
+function resortOptions(city, selected, { placeholder, withOther }) {
+  const list = city ? resortsFor(city) : [];
+  return (placeholder !== undefined ? `<option value="">${esc(placeholder)}</option>` : '')
+    + list.map((r) => `<option value="${r.code}" ${r.code === selected ? 'selected' : ''}>${esc(resortName(r))} · ${driveText(r.drive[city])}</option>`).join('')
+    + (withOther ? `<option value="${OTHER_RESORT}" ${selected === OTHER_RESORT ? 'selected' : ''}>其他雪场（手动填写）</option>` : '');
+}
+
+/** Destination label for a post: the resort's full name if it has one. */
+function destText(p) {
+  const r = p.resort && resortByCode(p.resort);
+  return r ? resortName(r) : p.destination;
+}
+
+function categoryBadge(p) {
+  const c = category(p.category);
+  return c ? `<span class="badge gray">${c.icon} ${esc(c.name)}</span>` : '';
+}
+
 function profileComplete() {
   return !!(state.me && (state.me.phone || state.me.wechat_id));
 }
@@ -225,9 +264,15 @@ async function homePage(query) {
   const to = query.get('to') || '';
   const date = query.get('date') || '';
   const city = currentCity(query);
+  if (query.has('city')) rememberCity(city);
+  const cat = query.get('category') || '';
+  // A resort filter only makes sense within its city.
+  const resort = city && query.get('resort') ? query.get('resort') : '';
   const params = new URLSearchParams();
   if (kind) params.set('kind', kind);
   if (city) params.set('city', city);
+  if (cat) params.set('category', cat);
+  if (resort) params.set('resort', resort);
   if (from) params.set('from', from);
   if (to) params.set('to', to);
   if (date) {
@@ -241,8 +286,8 @@ async function homePage(query) {
   const segBtn = (k, label) => `<button type="button" data-kind="${k}" class="${kind === k ? 'on' : ''}">${label}</button>`;
   const cards = posts.map((p) => `
     <a class="card post-card" href="#/post/${p.id}">
-      <div class="row between">${kindBadge(p.kind)}<span class="small muted">${esc(fmtTime(p.depart_at))}</span></div>
-      <div class="route">${esc(p.origin)}<span class="arrow">→</span>${esc(p.destination)}</div>
+      <div class="row between"><span class="row" style="gap:6px">${kindBadge(p.kind)}${categoryBadge(p)}</span><span class="small muted">${esc(fmtTime(p.depart_at))}</span></div>
+      <div class="route">${esc(p.origin)}<span class="arrow">→</span>${esc(destText(p))}</div>
       <div class="meta">
         ${city ? '' : cityTag(p.city)}
         <span>👥 ${esc(seatsText(p))}</span>
@@ -259,9 +304,18 @@ async function homePage(query) {
       <div class="muted">车主发布空座，乘客发布行程，双方互相选择，确认后交换联系方式。</div>
     </section>
     <form class="filters" id="filters">
-      <label class="city-pick">📍
-        <select name="city" id="city-select" aria-label="城市">${cityOptions(city, '全部城市')}</select>
-      </label>
+      <div class="pickers">
+        <label class="city-pick">📍
+          <select name="city" id="city-select" aria-label="城市">${cityOptions(city, '全部城市')}</select>
+        </label>
+        <select name="category" class="pick" aria-label="类别">
+          <option value="">全部类别</option>
+          ${categories().map((c) => `<option value="${c.code}" ${c.code === cat ? 'selected' : ''}>${c.icon} ${esc(c.name)}</option>`).join('')}
+        </select>
+        ${city ? `<select name="resort" class="pick" aria-label="雪场">
+          ${resortOptions(city, resort, { placeholder: '全部雪场', withOther: true })}
+        </select>` : ''}
+      </div>
       <div class="row between">
         <div class="seg" role="tablist">
           ${segBtn('', '全部')}${segBtn('driver', '🚗 车主发布')}${segBtn('rider', '🙋 乘客发布')}
@@ -280,18 +334,21 @@ async function homePage(query) {
     </div>`;
 
   const form = document.getElementById('filters');
-  const go = (k) => {
+  const go = (k, { cityChanged = false } = {}) => {
     const fd = new FormData(form);
     const q = new URLSearchParams();
     q.set('city', fd.get('city') || '');
     rememberCity(fd.get('city') || '');
     if (k) q.set('kind', k);
-    for (const key of ['from', 'to', 'date']) if (fd.get(key)) q.set(key, fd.get(key));
+    // Switching city clears the resort, which belongs to the old city.
+    const keys = cityChanged ? ['category', 'from', 'to', 'date'] : ['category', 'resort', 'from', 'to', 'date'];
+    for (const key of keys) if (fd.get(key)) q.set(key, fd.get(key));
     location.hash = `#/?${q}`;
   };
   form.addEventListener('submit', (e) => { e.preventDefault(); go(kind); });
   form.querySelectorAll('[data-kind]').forEach((b) => b.addEventListener('click', () => go(b.dataset.kind)));
-  document.getElementById('city-select').addEventListener('change', () => go(kind));
+  document.getElementById('city-select').addEventListener('change', () => go(kind, { cityChanged: true }));
+  form.querySelectorAll('select.pick').forEach((s) => s.addEventListener('change', () => go(kind)));
 }
 
 function loginPage() {
@@ -330,9 +387,11 @@ async function postPage(id) {
   const info = `
     <div class="card">
       <div class="row between">${kindBadge(p.kind)}${postStatusBadge(p)}</div>
-      <h1 style="margin:10px 0 14px">${esc(p.origin)}<span class="arrow">→</span>${esc(p.destination)}</h1>
+      <h1 style="margin:10px 0 14px">${esc(p.origin)}<span class="arrow">→</span>${esc(destText(p))}</h1>
       <dl class="kv">
+        ${category(p.category) ? `<dt>类别</dt><dd>${category(p.category).icon} ${esc(category(p.category).name)}</dd>` : ''}
         ${p.city ? `<dt>城市</dt><dd>📍 ${esc(cityName(p.city))}</dd>` : ''}
+        ${p.resort && resortByCode(p.resort)?.drive[p.city] ? `<dt>车程</dt><dd>${driveText(resortByCode(p.resort).drive[p.city])}（从${esc(cityName(p.city))}市区出发）</dd>` : ''}
         <dt>出发时间</dt><dd>${esc(fmtTime(p.depart_at))}</dd>
         <dt>${p.kind === 'driver' ? '座位' : '人数'}</dt><dd>${esc(seatsText(p))}</dd>
         ${p.price ? `<dt>价格</dt><dd>${esc(p.price)}</dd>` : ''}
@@ -504,6 +563,9 @@ async function formPage({ editId, query }) {
   const departValue = mode === 'edit' && base ? toLocalInput(base.depart_at) : '';
   const minValue = toLocalInput(new Date().toISOString());
   const defaultCity = base?.city || currentCity(new URLSearchParams()) || state.me.city || '';
+  const defaultCategory = base?.category || categories()[0]?.code;
+  // An existing post without a resort code used a typed destination ("other").
+  let selectedResort = base ? (base.resort || (base.category === 'ski' ? OTHER_RESORT : '')) : '';
 
   app.innerHTML = `
     <h1>${title}</h1>
@@ -519,11 +581,17 @@ async function formPage({ editId, query }) {
         </div>
         ${!hasVehicle && mode !== 'edit' ? '<div class="small muted" style="margin-top:6px">想以车主身份发布？先去 <a href="#/me">我的资料</a> 添加车辆。</div>' : ''}
       </div>
-      <label class="field">城市 <span class="hint">按出发地所在城市选，别人会在这个城市的列表里看到你的帖子</span>
-        <select name="city" required>${cityOptions(defaultCity, '请选择城市')}</select></label>
+      <div class="two">
+        <label class="field">类别
+          <select name="category" required>${categories().map((c) => `<option value="${c.code}" ${c.code === defaultCategory ? 'selected' : ''}>${c.icon} ${esc(c.name)}</option>`).join('')}</select></label>
+        <label class="field">城市 <span class="hint">按出发城市选</span>
+          <select name="city" required>${cityOptions(defaultCity, '请选择城市')}</select></label>
+      </div>
+      <label class="field" id="resort-field">雪场 <span class="hint">按车程从近到远排列</span>
+        <select name="resort" required></select></label>
       <div class="two">
         <label class="field">出发地<input name="origin" required maxlength="80" placeholder="例如：UofT 圣乔治校区" value="${esc(base?.origin)}"></label>
-        <label class="field">目的地<input name="destination" required maxlength="80" placeholder="例如：皮尔逊机场 YYZ" value="${esc(base?.destination)}"></label>
+        <label class="field" id="dest-field"><span id="dest-label">目的地</span><input name="destination" maxlength="80" value="${esc(base && !base.resort ? base.destination : '')}"></label>
       </div>
       <div class="two">
         <label class="field">出发时间<input name="depart_at" type="datetime-local" required min="${minValue}" value="${departValue}"></label>
@@ -554,12 +622,41 @@ async function formPage({ editId, query }) {
   }));
   applyKind();
 
+  // Ski: pick a resort near the chosen city; "other" (or a non-ski category) shows a free-text destination.
+  const resortField = document.getElementById('resort-field');
+  const destField = document.getElementById('dest-field');
+  const destInput = form.elements.destination;
+  const applyDestination = () => {
+    const isSki = form.elements.category.value === 'ski';
+    const city = form.elements.city.value;
+    resortField.classList.toggle('hidden', !isSki);
+    form.elements.resort.required = isSki;
+    if (isSki) {
+      const stillValid = selectedResort === OTHER_RESORT || resortsFor(city).some((r) => r.code === selectedResort);
+      if (!stillValid) selectedResort = '';
+      form.elements.resort.innerHTML = resortOptions(city, selectedResort, {
+        placeholder: city ? '请选择雪场' : '请先选城市', withOther: !!city,
+      });
+    }
+    const typed = !isSki || selectedResort === OTHER_RESORT;
+    destField.classList.toggle('hidden', !typed);
+    destInput.required = typed;
+    document.getElementById('dest-label').textContent = isSki ? '雪场名称' : '目的地';
+    destInput.placeholder = isSki ? '例如：Searchmont' : '例如：皮尔逊机场 YYZ';
+  };
+  form.elements.category.addEventListener('change', applyDestination);
+  form.elements.city.addEventListener('change', applyDestination);
+  form.elements.resort.addEventListener('change', () => { selectedResort = form.elements.resort.value; applyDestination(); });
+  applyDestination();
+
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = new FormData(form);
     const body = {
       kind,
       city: fd.get('city'),
+      category: fd.get('category'),
+      resort: fd.get('category') === 'ski' ? fd.get('resort') : null,
       origin: fd.get('origin'),
       destination: fd.get('destination'),
       depart_at: fd.get('depart_at') ? new Date(fd.get('depart_at')).toISOString() : '',
@@ -717,7 +814,7 @@ async function minePage(query) {
     const list = posts.map((p) => `
       <div class="card">
         <div class="row between">${kindBadge(p.kind)}${postStatusBadge(p)}</div>
-        <a href="#/post/${p.id}" style="color:inherit"><div class="post-card"><div class="route">${esc(p.origin)}<span class="arrow">→</span>${esc(p.destination)}</div></div></a>
+        <a href="#/post/${p.id}" style="color:inherit"><div class="post-card"><div class="route">${esc(p.origin)}<span class="arrow">→</span>${esc(destText(p))}</div></div></a>
         <div class="meta row small muted" style="gap:4px 14px">
           ${cityTag(p.city)}<span>🕐 ${esc(fmtTime(p.depart_at))}</span><span>👥 ${esc(seatsText(p))}</span>
           ${p.pending_count ? `<span class="badge warn">${p.pending_count} 条新申请</span>` : ''}
@@ -735,7 +832,7 @@ async function minePage(query) {
   const list = requests.map((r) => `
     <div class="card">
       <div class="row between">${kindBadge(r.post.kind)}${REQ_STATUS[r.status] || ''}</div>
-      <a href="#/post/${r.post.id}" style="color:inherit"><div class="post-card"><div class="route">${esc(r.post.origin)}<span class="arrow">→</span>${esc(r.post.destination)}</div></div></a>
+      <a href="#/post/${r.post.id}" style="color:inherit"><div class="post-card"><div class="route">${esc(r.post.origin)}<span class="arrow">→</span>${esc(destText(r.post))}</div></div></a>
       <div class="meta row small muted" style="gap:4px 14px">
         <span>🕐 ${esc(fmtTime(r.post.depart_at))}</span>
         <span class="row" style="gap:6px">${avatar(r.post.owner.avatar, r.post.owner.name)}${esc(r.post.owner.name)}</span>

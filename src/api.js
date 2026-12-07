@@ -1,20 +1,13 @@
 import { HttpError, json, readJson, str, int, nowIso, newId } from './util.js';
 import { devLoginEnabled } from './auth.js';
+import {
+  CITIES, CATEGORIES, RESORTS, OTHER_RESORT, isCity, isCategory, findResort,
+} from './catalog.js';
 
 const MAX_QR_BYTES = 2 * 1024 * 1024;
 const QR_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
 // Posts stay visible in the public list until this long after departure.
 const LIST_GRACE_MS = 60 * 60 * 1000;
-
-// Supported cities. To add one, append here; the front end reads this list from /api/me.
-export const CITIES = [
-  { code: 'toronto', name: '多伦多' },
-  { code: 'ottawa', name: '渥太华' },
-  { code: 'montreal', name: '蒙特利尔' },
-  { code: 'calgary', name: '卡尔加里' },
-  { code: 'vancouver', name: '温哥华' },
-];
-const isCity = (c) => CITIES.some((x) => x.code === c);
 
 function cityField(value, { required }) {
   if (value == null || value === '') {
@@ -113,6 +106,8 @@ function shapePost(row) {
     id: row.id,
     kind: row.kind,
     city: row.city,
+    category: row.category,
+    resort: row.resort,
     origin: row.origin,
     destination: row.destination,
     depart_at: row.depart_at,
@@ -156,11 +151,34 @@ function parsePostBody(body, { vehicle }) {
   if (departMs < Date.now() - 5 * 60 * 1000) throw new HttpError(400, '出发时间不能早于现在');
   if (departMs > Date.now() + 180 * 86400_000) throw new HttpError(400, '出发时间不能超过 180 天以后');
   const maxSeats = kind === 'driver' ? vehicle.seats : 8;
+  const city = cityField(body.city, { required: true });
+  if (!isCategory(body.category)) throw new HttpError(400, '请选择类别');
+  const category = body.category;
+
+  // Ski trips pick a resort near the city, or 'other' with a typed destination.
+  let resort = null;
+  let destination;
+  if (category === 'ski') {
+    if (body.resort === OTHER_RESORT) {
+      destination = str(body.destination, '雪场名称', { max: 80, required: true });
+    } else {
+      const r = findResort(body.resort);
+      if (!r) throw new HttpError(400, '请选择雪场');
+      if (!r.drive[city]) throw new HttpError(400, '这个雪场不在所选城市的列表里');
+      resort = r.code;
+      destination = r.name;
+    }
+  } else {
+    destination = str(body.destination, '目的地', { max: 80, required: true });
+  }
+
   return {
     kind,
-    city: cityField(body.city, { required: true }),
+    city,
+    category,
+    resort,
     origin: str(body.origin, '出发地', { max: 80, required: true }),
-    destination: str(body.destination, '目的地', { max: 80, required: true }),
+    destination,
     depart_at: new Date(departMs).toISOString(),
     seats: int(body.seats, kind === 'driver' ? '空座数' : '人数', { min: 1, max: maxSeats }),
     price: str(body.price, '价格', { max: 40 }),
@@ -178,6 +196,8 @@ async function getMe({ env, url, user }) {
     devLogin: devLoginEnabled(env, url),
     googleConfigured: !!(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET),
     cities: CITIES,
+    categories: CATEGORIES,
+    resorts: RESORTS,
   };
   if (!user) return json({ user: null, vehicle: null, config });
   const vehicle = await getVehicle(env, user.id);
@@ -297,6 +317,13 @@ async function listPosts({ env, url }) {
   const city = q.get('city');
   if (city && isCity(city)) { where.push('p.city = ?'); binds.push(city); }
 
+  const category = q.get('category');
+  if (category && isCategory(category)) { where.push('p.category = ?'); binds.push(category); }
+
+  const resort = q.get('resort');
+  if (resort === OTHER_RESORT) where.push('p.resort IS NULL');
+  else if (resort && findResort(resort)) { where.push('p.resort = ?'); binds.push(resort); }
+
   // Date filter: client sends the local day as an ISO range.
   const after = Date.parse(q.get('after') || '');
   const before = Date.parse(q.get('before') || '');
@@ -372,9 +399,9 @@ async function createPost({ env, request, user }) {
   const id = newId();
   const now = nowIso();
   await env.DB.prepare(
-    `INSERT INTO posts (id, user_id, kind, city, origin, destination, depart_at, seats, price, notes, status, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
-  ).bind(id, user.id, data.kind, data.city, data.origin, data.destination, data.depart_at,
+    `INSERT INTO posts (id, user_id, kind, city, category, resort, origin, destination, depart_at, seats, price, notes, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
+  ).bind(id, user.id, data.kind, data.city, data.category, data.resort, data.origin, data.destination, data.depart_at,
     data.seats, data.price, data.notes, now, now).run();
   return json({ id }, 201);
 }
@@ -387,9 +414,10 @@ async function updatePost(ctx, id) {
     throw new HttpError(400, `已经确认了 ${row.accepted_seats} 位乘客，空座数不能少于这个数`);
   }
   await ctx.env.DB.prepare(
-    `UPDATE posts SET city = ?, origin = ?, destination = ?, depart_at = ?, seats = ?, price = ?, notes = ?, updated_at = ?
+    `UPDATE posts SET city = ?, category = ?, resort = ?, origin = ?, destination = ?, depart_at = ?, seats = ?,
+       price = ?, notes = ?, updated_at = ?
      WHERE id = ?`,
-  ).bind(data.city, data.origin, data.destination, data.depart_at, data.seats, data.price, data.notes, nowIso(), id).run();
+  ).bind(data.city, data.category, data.resort, data.origin, data.destination, data.depart_at, data.seats, data.price, data.notes, nowIso(), id).run();
   return json({ ok: true });
 }
 
