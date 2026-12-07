@@ -952,7 +952,9 @@ function untilText(iso) {
 
 /** One person on a trip, with their contact (only ever returned for confirmed companions). */
 function companionRow(c, t) {
-  const canReport = c.request_id && t && Date.parse(t.post.depart_at) + REPORT_WINDOW_MS > Date.now();
+  // Reports open once the departure time has passed, for 3 days.
+  const departed = t ? Date.parse(t.post.depart_at) : NaN;
+  const canReport = c.request_id && departed <= Date.now() && departed + REPORT_WINDOW_MS > Date.now();
   const roleText = c.role === 'driver' ? '车主' : `乘客${c.seats ? ` · ${c.seats} 人` : ''}`;
   const car = c.vehicle
     ? `<div class="small muted">🚙 ${esc(c.vehicle.model)}${c.vehicle.color ? ` · ${esc(c.vehicle.color)}` : ''}${c.vehicle.plate ? ` · 车牌 <strong>${esc(c.vehicle.plate)}</strong>` : ''}</div>` : '';
@@ -1113,7 +1115,7 @@ async function creditPage(query) {
       <details class="small" style="margin-top:10px">
         <summary>信誉分规则</summary>
         <ul class="rules">
-          <li>每人 3 分。确认拼车后对方临时违约（放鸽子、临时取消），你可以在出发后 3 天内举报，必须附上截图证据。</li>
+          <li>每人 3 分。确认拼车后对方临时违约（放鸽子、临时取消），等出发时间过了之后，可以在 3 天内举报，必须附上截图证据。出发前不能举报。</li>
           <li>举报成立就扣被举报人 1 分。被举报人可以在 2 天内上传截图申诉，申诉后分数马上恢复。</li>
           <li>信誉分扣完后，账号只能浏览，不能发帖或拼车，发的帖子也会暂时隐藏。</li>
           <li>扣分后每 ${c.interval_days} 天恢复 1 分。第一次限制使用 14 天，之后每多一次，限制时间和恢复间隔都多一周。</li>
@@ -1164,8 +1166,8 @@ async function creditPage(query) {
       ${scoreCard}
       ${against ? `<h2 style="margin-top:22px">别人对我的举报</h2>${against}` : ''}
       <h2 style="margin-top:22px">举报违约</h2>
-      <p class="small muted" style="margin:-6px 0 0">只能举报和你确认过拼车的人，出发后 3 天内有效。举报会立刻扣对方 1 分，请如实填写并附上截图。</p>
-      ${reportable || '<div class="card empty">目前没有可以举报的拼车。</div>'}
+      <p class="small muted" style="margin:-6px 0 0">只能举报和你确认过拼车的人，行程出发时间过了之后才能举报，3 天内有效。举报会立刻扣对方 1 分，请如实填写并附上截图。</p>
+      ${reportable || `<div class="card empty">目前没有可以举报的拼车。${d.upcoming_confirmed ? `<br><span class="small">你有 ${d.upcoming_confirmed} 个确认的行程还没出发，出发时间过了之后才能举报。</span>` : ''}</div>`}
       ${filed ? `<h2 style="margin-top:22px">我提交的举报</h2>${filed}` : ''}
     </div>`;
 

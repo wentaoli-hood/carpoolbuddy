@@ -12,7 +12,7 @@ const MAX_QR_BYTES = 2 * 1024 * 1024;
 const QR_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
 // Posts stay visible in the public list until this long after departure.
 const LIST_GRACE_MS = 60 * 60 * 1000;
-// A confirmed ride can be reported until this long after departure.
+// A confirmed ride can be reported once its departure time has passed, until this long after.
 const REPORT_AFTER_MS = 3 * 86400_000;
 const MAX_EVIDENCE = 4;
 const MAX_EVIDENCE_BYTES = 5 * 1024 * 1024;
@@ -765,8 +765,9 @@ const REPORT_SELECT = `
 
 async function myCredit({ env, user }) {
   requireUser(user);
+  const now = nowIso();
   const since = new Date(Date.now() - REPORT_AFTER_MS).toISOString();
-  const [against, filed, reportable] = await env.DB.batch([
+  const [against, filed, reportable, upcoming] = await env.DB.batch([
     env.DB.prepare(`${REPORT_SELECT} WHERE x.reported_id = ? ORDER BY x.created_at DESC LIMIT 100`).bind(user.id),
     env.DB.prepare(`${REPORT_SELECT} WHERE x.reporter_id = ? ORDER BY x.created_at DESC LIMIT 100`).bind(user.id),
     // Confirmed rides (even if later cancelled) that I can still report.
@@ -777,14 +778,20 @@ async function myCredit({ env, user }) {
               ou.display_name AS owner_name, ou.avatar_url AS owner_avatar
        FROM requests r JOIN posts p ON p.id = r.post_id
        JOIN users ru ON ru.id = r.user_id JOIN users ou ON ou.id = p.user_id
-       WHERE r.accepted_at IS NOT NULL AND (r.user_id = ?1 OR p.user_id = ?1) AND p.depart_at > ?2
+       WHERE r.accepted_at IS NOT NULL AND (r.user_id = ?1 OR p.user_id = ?1) AND p.depart_at > ?2 AND p.depart_at <= ?3
          AND NOT EXISTS (SELECT 1 FROM reports x WHERE x.request_id = r.id AND x.reporter_id = ?1)
        ORDER BY p.depart_at DESC LIMIT 100`,
-    ).bind(user.id, since),
+    ).bind(user.id, since, now),
+    // Confirmed rides that haven't departed yet: reportable once they do.
+    env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM requests r JOIN posts p ON p.id = r.post_id
+       WHERE r.accepted_at IS NOT NULL AND (r.user_id = ?1 OR p.user_id = ?1) AND p.depart_at > ?2`,
+    ).bind(user.id, now),
   ]);
   const { anchor, ...credit } = creditState(user);
   return json({
     credit,
+    upcoming_confirmed: upcoming.results[0].n,
     against: against.results.map((r) => shapeReport(r, user.id)),
     filed: filed.results.map((r) => shapeReport(r, user.id)),
     reportable: reportable.results.map((r) => {
@@ -823,6 +830,7 @@ async function createReport({ env, request, user }) {
   if (!r || !r.accepted_at) throw new HttpError(404, '没有找到这次确认过的拼车');
   const iOwn = r.owner_id === user.id;
   if (!iOwn && r.user_id !== user.id) throw new HttpError(403, '只能举报和你确认过拼车的人');
+  if (Date.parse(r.depart_at) > Date.now()) throw new HttpError(400, '行程还没到出发时间，出发时间过了之后才能举报');
   if (Date.parse(r.depart_at) + REPORT_AFTER_MS < Date.now()) throw new HttpError(400, '已经超过举报期限（出发后 3 天内）');
   const reportedId = iOwn ? r.user_id : r.owner_id;
   const dup = await env.DB.prepare('SELECT 1 FROM reports WHERE request_id = ? AND reporter_id = ?')
