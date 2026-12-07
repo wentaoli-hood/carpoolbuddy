@@ -263,9 +263,11 @@ function renderNav(path) {
   document.title = L('CarpoolBuddy 拼车', 'CarpoolBuddy');
   const link = (href, label, match) =>
     `<a href="${href}" class="${match ? 'active' : ''}">${label}</a>`;
-  langToggle.textContent = L('EN', '中');
-  langToggle.title = L('Switch to English', '切换到中文');
-  langToggle.setAttribute('aria-label', langToggle.title);
+  if (langToggle) {
+    langToggle.textContent = L('EN', '中');
+    langToggle.title = L('Switch to English', '切换到中文');
+    langToggle.setAttribute('aria-label', langToggle.title);
+  }
   if (!state.me) {
     nav.innerHTML = link('#/', L('找车 / 找人', 'Browse'), path === '/')
       + link('#/login', L('登录', 'Log in'), path === '/login');
@@ -279,7 +281,7 @@ function renderNav(path) {
     + `<a href="#/me" class="${path === '/me' ? 'active' : ''}" title="${L('我的资料', 'My profile')}">${avatar(state.me.avatar_url, state.me.display_name)}</a>`;
 }
 
-langToggle.addEventListener('click', () => {
+langToggle?.addEventListener('click', () => {
   setLang(lang === 'en' ? 'zh' : 'en');
   router();
 });
