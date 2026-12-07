@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="490 650 950 820">
+  <style>
+    .s { fill: none; stroke: #16191d; stroke-width: 30; stroke-linecap: round; stroke-linejoin: round; }
+    .t { stroke-width: 14; }
+    .f { fill: #16191d; }
+    @media (prefers-color-scheme: dark) {
+      .s { stroke: #eef0f2; }
+      .f { fill: #eef0f2; }
+    }
+  </style>
+  <!-- cable car -->
+  <path class="s t" d="M512 900 L806 686" />
+  <path class="s t" d="M651 800 V895 M628 798 H675" />
+  <path class="s t" d="M588 860 V880 M726 760 V780" />
+  <rect class="f" x="568" y="874" width="40" height="34" rx="7" />
+  <rect class="f" x="706" y="774" width="40" height="34" rx="7" />
+  <!-- mountains -->
+  <path class="s" d="M515 1010 L815 768 L1083 1008 M815 768 L707 1010" />
+  <path class="s" d="M975 905 L1043 845 L1104 895 L1185 824 L1417 1007 M1185 824 L1285 1010" />
+  <!-- road -->
+  <path class="s" d="M1075 1008 C900 1030 815 1070 848 1108 C885 1148 1085 1160 1122 1212 C1160 1268 900 1350 540 1440" />
+  <path class="s" d="M1083 1010 C955 1025 880 1058 912 1086 C950 1112 1180 1128 1250 1205 C1312 1282 1150 1390 1063 1440" />
+  <!-- car -->
+  <g class="f" transform="rotate(12 1082 1100)">
+    <rect x="1030" y="1090" width="104" height="24" rx="8" />
+    <path d="M1050 1092 L1064 1072 H1102 L1118 1092 Z" />
+    <circle cx="1054" cy="1116" r="10" />
+    <circle cx="1110" cy="1116" r="10" />
+  </g>
+</svg>

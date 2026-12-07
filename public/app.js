@@ -273,7 +273,7 @@ function loginPage() {
     ? '<p class="small muted">⚠️ 服务器还没配置 Google 登录密钥。</p>' : '';
   return `
     <div class="card login-box">
-      <div style="font-size:40px">🚗</div>
+      <img src="/icon.svg" alt="" style="width:96px;height:83px;margin:0 auto 4px;display:block">
       <h1>登录 CarpoolBuddy</h1>
       <p class="muted">用 Google 账号登录后，就可以发布行程、申请搭车。</p>
       <a class="btn primary block google-btn" href="${loginUrl()}">
