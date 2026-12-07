@@ -195,6 +195,7 @@ function renderNav(path) {
   }
   nav.innerHTML = link('#/', '找车 / 找人', path === '/')
     + link('#/new', '发布', path === '/new')
+    + link('#/trips', '我的行程', path === '/trips')
     + link('#/mine', '我的帖子', path === '/mine')
     + (state.me.is_admin ? link('#/admin', '管理', path.startsWith('/admin')) : '')
     + `<a href="#/me" class="${path === '/me' ? 'active' : ''}" title="我的资料">${avatar(state.me.avatar_url, state.me.display_name)}</a>`;
@@ -221,6 +222,7 @@ async function router() {
     [/^\/edit\/([\w-]+)$/, (m) => formPage({ editId: m[1] })],
     [/^\/me$/, () => profilePage(query)],
     [/^\/mine$/, () => minePage(query)],
+    [/^\/trips$/, () => tripsPage(query)],
     [/^\/admin$/, () => adminPage(query)],
     [/^\/admin\/user\/([\w-]+)$/, (m) => adminUserPage(m[1])],
   ];
@@ -843,6 +845,99 @@ async function minePage(query) {
       ${r.owner_contact ? `<div style="margin-top:10px">${contactBlock(r.owner_contact, `${r.post.owner.name} 的联系方式`)}</div>` : ''}
     </div>`).join('');
   return `<h1>我的帖子</h1>${tabs}<div class="stack">${list || '<div class="card empty">还没有申请过别人的行程。<br><br><a href="#/">去看看</a></div>'}</div>`;
+}
+
+// ---------- trips ----------
+
+function untilText(iso) {
+  const ms = new Date(iso).getTime() - Date.now();
+  if (ms < 0) return '';
+  const h = Math.floor(ms / 3600_000);
+  if (h < 1) return '马上出发';
+  if (h < 24) return `${h} 小时后出发`;
+  return `${Math.floor(h / 24)} 天后出发`;
+}
+
+/** One person on a trip, with their contact (only ever returned for confirmed companions). */
+function companionRow(c) {
+  const roleText = c.role === 'driver' ? '车主' : `乘客${c.seats ? ` · ${c.seats} 人` : ''}`;
+  const car = c.vehicle
+    ? `<div class="small muted">🚙 ${esc(c.vehicle.model)}${c.vehicle.color ? ` · ${esc(c.vehicle.color)}` : ''}${c.vehicle.plate ? ` · 车牌 <strong>${esc(c.vehicle.plate)}</strong>` : ''}</div>` : '';
+  const ct = c.contact || {};
+  const links = [
+    ct.phone ? `<a class="btn sm" href="tel:${esc(ct.phone)}">📞 ${esc(ct.phone)}</a>` : '',
+    ct.wechat_id ? `<button class="btn sm" data-copy="${esc(ct.wechat_id)}">💬 ${esc(ct.wechat_id)}（复制）</button>` : '',
+  ].join('');
+  return `
+    <div class="companion">
+      <div class="row" style="gap:10px;align-items:flex-start">
+        ${avatar(c.avatar, c.name)}
+        <div class="grow">
+          <div><strong>${esc(c.name)}</strong> <span class="small muted">${roleText}</span></div>
+          ${car}
+          <div class="actions" style="margin-top:6px">${links || '<span class="small muted">对方没填联系方式</span>'}</div>
+          ${ct.qr_url ? `<details class="small" style="margin-top:6px"><summary>微信二维码</summary><img class="qr-preview" src="${esc(ct.qr_url)}" alt="微信二维码" loading="lazy"></details>` : ''}
+        </div>
+      </div>
+    </div>`;
+}
+
+function tripCard(t) {
+  const p = t.post;
+  const r = p.resort && resortByCode(p.resort);
+  const roleBadge = t.role === 'driver'
+    ? '<span class="badge driver">🚗 我开车</span>'
+    : '<span class="badge rider">🙋 我搭车</span>';
+  let state = '';
+  if (t.past) state = '<span class="badge gray">已结束</span>';
+  else if (p.status === 'closed') state = '<span class="badge gray">已关闭</span>';
+  else state = `<span class="badge ok">${esc(untilText(p.depart_at))}</span>`;
+
+  let people;
+  if (t.role === 'driver' && t.is_owner) {
+    const taken = p.accepted_seats;
+    people = `<div class="small muted">乘客：已确认 ${taken} / ${p.seats} 座${p.pending_count ? ` · <a href="#/post/${p.id}">${p.pending_count} 条申请待处理</a>` : ''}</div>`
+      + (t.companions.length ? t.companions.map(companionRow).join('') : '<div class="muted small" style="margin-top:6px">还没有确认的乘客。</div>');
+  } else {
+    people = t.companions.map(companionRow).join('')
+      + (t.other_passengers ? `<div class="small muted" style="margin-top:6px">同车还有 ${t.other_passengers} 位乘客</div>` : '');
+  }
+
+  return `
+    <div class="card trip">
+      <div class="row between"><span class="row" style="gap:6px">${roleBadge}${categoryBadge(p)}</span>${state}</div>
+      <a href="#/post/${p.id}" style="color:inherit"><div class="route" style="font-size:17px;font-weight:600;margin:8px 0 2px">${esc(p.origin)}<span class="arrow">→</span>${esc(destText(p))}</div></a>
+      <div class="meta row small muted" style="gap:4px 14px">
+        <span>🕐 ${esc(fmtTime(p.depart_at))}</span>
+        ${cityTag(p.city)}
+        ${r && r.drive[p.city] ? `<span>🛣 ${driveText(r.drive[p.city])}</span>` : ''}
+        ${t.seats ? `<span>👥 ${t.seats} 人</span>` : ''}
+        ${p.price ? `<span>💰 ${esc(p.price)}</span>` : ''}
+      </div>
+      <div class="trip-people">${people}</div>
+    </div>`;
+}
+
+async function tripsPage(query) {
+  requireLogin();
+  const tab = query.get('tab') === 'past' ? 'past' : 'upcoming';
+  const { trips } = await api('/my/trips');
+  const upcoming = trips.filter((t) => !t.past).sort((a, b) => a.post.depart_at.localeCompare(b.post.depart_at));
+  const past = trips.filter((t) => t.past);
+  const list = tab === 'past' ? past : upcoming;
+  const tabs = `
+    <div class="seg" style="margin-bottom:14px">
+      <button type="button" class="${tab === 'upcoming' ? 'on' : ''}" onclick="location.hash='#/trips'">即将出发（${upcoming.length}）</button>
+      <button type="button" class="${tab === 'past' ? 'on' : ''}" onclick="location.hash='#/trips?tab=past'">已结束（${past.length}）</button>
+    </div>`;
+  const empty = tab === 'past'
+    ? '<div class="card empty">还没有已结束的行程。</div>'
+    : `<div class="card empty">还没有行程。<br><br>车主发布行程，或者你的拼车申请被确认后，都会出现在这里。<br><br><a class="btn primary" href="#/">去找车 / 找人</a></div>`;
+  return `
+    <h1>我的行程</h1>
+    <p class="muted small" style="margin-top:-8px">你发布的车主行程，以及已经确认的拼车，都在这里。联系方式只对确认的同行人可见。</p>
+    ${tabs}
+    <div class="stack">${list.length ? list.map(tripCard).join('') : empty}</div>`;
 }
 
 // ---------- admin ----------

@@ -55,6 +55,7 @@ export async function handleApi(request, env, url, user) {
 
   if ((p = route('GET', 'my/posts'))) return myPosts(ctx);
   if ((p = route('GET', 'my/requests'))) return myRequests(ctx);
+  if ((p = route('GET', 'my/trips'))) return myTrips(ctx);
 
   throw new HttpError(404, '接口不存在');
 }
@@ -543,4 +544,104 @@ async function myRequests({ env, user }) {
         : null,
     })),
   });
+}
+
+// ---------- trips ----------
+
+/**
+ * A user's trips:
+ *  - every driver post they published (they're driving, with or without passengers yet);
+ *  - any post where a ride between them and the other side was confirmed (accepted request):
+ *    a rider accepted onto a driver post, or a driver whose offer on a rider post was accepted.
+ * Contact info is shown only for the people you're confirmed with.
+ */
+async function myTrips({ env, user }) {
+  requireUser(user);
+  const me = user.id;
+  const [posts, accepted, owners] = await env.DB.batch([
+    env.DB.prepare(
+      `${POST_SELECT}
+       WHERE (p.user_id = ?1 AND p.kind = 'driver')
+          OR (p.user_id = ?1 AND p.kind = 'rider'
+              AND EXISTS (SELECT 1 FROM requests r WHERE r.post_id = p.id AND r.status = 'accepted'))
+          OR p.id IN (SELECT post_id FROM requests WHERE user_id = ?1 AND status = 'accepted')
+       ORDER BY p.depart_at DESC LIMIT 300`,
+    ).bind(me),
+    // Everyone confirmed on those posts, with their contact and car.
+    env.DB.prepare(
+      `SELECT r.post_id, r.user_id, r.seats, u.display_name, u.avatar_url, u.phone, u.wechat_id, u.wechat_qr_key,
+              v.make_model, v.color, v.plate
+       FROM requests r JOIN users u ON u.id = r.user_id
+       LEFT JOIN vehicles v ON v.user_id = r.user_id
+       WHERE r.status = 'accepted' AND r.post_id IN (
+         SELECT id FROM posts WHERE user_id = ?1
+         UNION SELECT post_id FROM requests WHERE user_id = ?1 AND status = 'accepted')`,
+    ).bind(me),
+    // Owners of posts I was confirmed on.
+    env.DB.prepare(
+      `SELECT u.id, u.display_name, u.avatar_url, u.phone, u.wechat_id, u.wechat_qr_key,
+              v.make_model, v.color, v.plate
+       FROM users u LEFT JOIN vehicles v ON v.user_id = u.id
+       WHERE u.id IN (SELECT p.user_id FROM posts p JOIN requests r ON r.post_id = p.id
+                      WHERE r.user_id = ?1 AND r.status = 'accepted')`,
+    ).bind(me),
+  ]);
+
+  const byPost = {};
+  for (const a of accepted.results) (byPost[a.post_id] ||= []).push(a);
+  const ownerById = Object.fromEntries(owners.results.map((o) => [o.id, o]));
+
+  const person = (u, id, role, { seats, withCar } = {}) => ({
+    id,
+    role,
+    name: u.display_name,
+    avatar: u.avatar_url,
+    seats: seats ?? null,
+    contact: contactOf({ ...u, id }),
+    vehicle: withCar && u.make_model ? { model: u.make_model, color: u.color, plate: u.plate } : null,
+  });
+
+  const trips = posts.results.map((row) => {
+    const post = shapePost(row);
+    const confirmed = byPost[row.id] || [];
+    const isOwner = row.user_id === me;
+    let role;
+    let companions;
+    let seats = null;
+    let otherPassengers = 0;
+
+    if (isOwner && row.kind === 'driver') {
+      role = 'driver';
+      companions = confirmed.map((a) => person(a, a.user_id, 'passenger', { seats: a.seats }));
+    } else if (isOwner) {
+      // My rider post: the confirmed driver(s) are taking me.
+      role = 'rider';
+      seats = row.seats;
+      companions = confirmed.map((a) => person(a, a.user_id, 'driver', { withCar: true }));
+    } else {
+      const owner = ownerById[row.user_id];
+      const mine = confirmed.find((a) => a.user_id === me);
+      if (row.kind === 'driver') {
+        // I'm a confirmed passenger; other passengers are counted, not listed.
+        role = 'rider';
+        seats = mine?.seats ?? 1;
+        otherPassengers = confirmed.filter((a) => a.user_id !== me).reduce((s, a) => s + a.seats, 0);
+        companions = owner ? [person(owner, row.user_id, 'driver', { withCar: true })] : [];
+      } else {
+        // I'm the confirmed driver for someone's rider post.
+        role = 'driver';
+        companions = owner ? [person(owner, row.user_id, 'passenger', { seats: row.seats })] : [];
+      }
+    }
+    return {
+      post,
+      role,
+      is_owner: isOwner,
+      seats,
+      other_passengers: otherPassengers,
+      companions,
+      past: Date.parse(row.depart_at) < Date.now(),
+    };
+  });
+  return json({ trips });
 }
